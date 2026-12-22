@@ -542,6 +542,9 @@ def publish(tracks: list, name: str = "", start_offset_ms: int = 0) -> dict:
         "start_offset_ms": max(0, int(start_offset_ms or 0)),
     }
     _write(record)
+    # Alexa starts at the top of a fresh publish. The token is a hash of the
+    # list, so the same list published again must not inherit an old position.
+    note_served(token, 0)
     _evict()
 
     # The first tracks start buffering now, before Alexa has been told
@@ -590,6 +593,54 @@ def start_offset_ms(token: str) -> int:
     if record is None:
         return 0
     return max(0, int(record.get("start_offset_ms") or 0))
+
+
+# The play-order index of the last item handed to Alexa, per published token.
+# In memory only: the directive handlers run in this process, and a queue that
+# outlives a restart falls back to being appended to.
+_SERVED: dict[str, int] = {}
+
+
+def note_served(token: str, index: int | None) -> None:
+    """Record the last item Alexa was handed, or None when it cannot be known.
+
+    None is for a queue Alexa is shuffling: its play order is not the stored
+    order, so an index into one says nothing about the other.
+    """
+    _SERVED.pop(token, None)
+    if index is not None:
+        _SERVED[token] = index
+        while len(_SERVED) > 64:
+            del _SERVED[next(iter(_SERVED))]
+
+
+def served_index(token: str) -> int | None:
+    """Index of the last item handed to Alexa for this token, if known."""
+    return _SERVED.get(token)
+
+
+def replace_upcoming(token: str, tracks: list) -> dict | None:
+    """Replace everything after the last item Alexa was handed.
+
+    For a next track that changed after the queue was published. Alexa asks for
+    an item by position, so appending the new track would leave the old one in
+    front of it. Items already handed over are kept: Alexa counts from them,
+    and shortening the list behind it ends playback.
+
+    Returns the updated record, or None if the token is unknown or expired, or
+    if what Alexa holds is not known.
+    """
+    served = _SERVED.get(token)
+    record = _read(_path(token))
+    if served is None or record is None or _expired(record):
+        return None
+    _keys, songs = _songs_from_tracks(tracks)
+    record["tracks"] = list(record.get("tracks", []))[:served + 1] + songs
+    record["requested"] = served + 1 + len(_keys)
+    _write(record)
+    mastream_cache.prefetch([s["ma_ref"] for s in songs if s.get("ma_ref")])
+    _forget_resolved(record["token"])
+    return record
 
 
 def append_to_queue(token: str, tracks: list) -> dict | None:

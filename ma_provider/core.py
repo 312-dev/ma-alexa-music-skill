@@ -1883,6 +1883,13 @@ def _notify_position(content_id: str, index: int, queue_id: str) -> None:
         logger.debug("position observer raised, ignoring", exc_info=True)
 
 
+def _note_served(content_id: str, index: int, state: dict) -> None:
+    """Tell queue_api which item of a published queue Alexa now holds."""
+    kind, _, token = content_id.partition(":")
+    if kind == queue_api.CONTENT_PREFIX:
+        queue_api.note_served(token, None if state.get("shuffle") else index)
+
+
 def handle_get_next_item(payload: dict) -> dict:
     content_id, index, queue_id = _locate(payload)
     # `index` is the item playing right now: Alexa prefetches the next track
@@ -1903,6 +1910,7 @@ def handle_get_next_item(payload: dict) -> dict:
             nxt_index = 0
 
     nxt = item_at(content_id, nxt_index, queue_id)
+    _note_served(content_id, nxt_index if nxt is not None else index, state)
     if nxt is None:
         return envelope(
             "Alexa.Audio.PlayQueue",
@@ -1927,6 +1935,7 @@ def handle_get_previous_item(payload: dict) -> dict:
     prev = item_at(content_id, prev_index, queue_id)
     if prev is None:
         return error("Alexa.Media", "ITEM_NOT_FOUND", "start of queue")
+    _note_served(content_id, prev_index, state)
     _notify_position(content_id, prev_index, queue_id)
     return envelope("Alexa.Audio.PlayQueue", "GetPreviousItem.Response", {"item": prev})
 

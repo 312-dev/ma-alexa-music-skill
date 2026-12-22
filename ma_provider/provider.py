@@ -303,11 +303,33 @@ VOLUME_SETTLE_SECONDS = 30.0
 VOLUME_CONFIRM_SECONDS = 4.0
 
 # How long to give Alexa to act on a play command before sending it again.
-# Measured 2026-08-03: when Amazon does act, the search arrives 1.8 to 2.0
-# seconds after `run_custom` returns. Four seconds is comfortably past that, so
-# a resend means the command really was dropped rather than merely slow, and a
-# working play is never spoken twice.
-PLAY_CONFIRM_SECONDS = 4.0
+# When Amazon does act, the search usually arrives 1.2 to 2.0 seconds after
+# `run_custom` returns, but 4.5 seconds has been measured (2026-12-22). A resend
+# sent before a slow one lands starts the track twice, so this sits past that.
+PLAY_CONFIRM_SECONDS = 6.0
+
+# For this long after a play command, a reported PAUSED is the stream being
+# replaced and not the new one. Measured 2026-12-22 on a seek: PAUSED up to 4.1
+# seconds after the command, with the new position playing 3 seconds later.
+START_SETTLE_SECONDS = 6.0
+
+# An Echo that is still buffering also reports PAUSED, at the position it was
+# told to start from. Usually sound comes within 6 seconds of the command; 11
+# has been measured (2026-12-22), so until the position moves a PAUSED is
+# disbelieved for this long.
+START_LIMIT_SECONDS = 15.0
+
+# How long after Alexa starts a published queue to read its real position. Sound
+# begins about 4 seconds after the Initiate when the start is part way into a
+# track, and the read has to fall after START_SETTLE_SECONDS.
+START_READ_SECONDS = 5.5
+START_REREAD_SECONDS = 2.0
+START_READS = 4
+
+# How far past the expected end of a track to look for the next one, and how
+# often to look again if Alexa still names the old one.
+BOUNDARY_READ_SECONDS = 1.0
+BOUNDARY_READS = 5
 
 # How soon after a control to read the real state back. Long enough for Alexa
 # to have actually done the thing, short enough that a resume does not sit at
@@ -566,6 +588,15 @@ class MaAlexaPlayer(Player):
     # of relying on every writer to have run in the right order.
     _stopped_at = 0.0
     _played_at = 0.0
+    # When the last play command was sent. Apart from `_played_at`, which every
+    # report of PLAYING moves.
+    _play_sent_at = float("-inf")
+    # A play was sent and Alexa has not yet reported a position past its start.
+    _starting = False
+    # A read of Alexa timed to a start or to the end of a track.
+    _timed_read: asyncio.Task | None = None
+    # Whether the track the directive channel last named should be over by now.
+    _past_end = False
     # The last thing anyone deliberately asked this player to do: play, pause
     # or stop. Alexa reports a stopped queue and a paused one identically, so
     # this is the only thing that can tell them apart.
@@ -760,6 +791,47 @@ class MaAlexaPlayer(Player):
 
         self._resync = asyncio.create_task(run())
 
+    def _read_at_boundary(self, starting: bool) -> None:
+        """Read Alexa once a start has settled, or once a track should have ended.
+
+        With push connected the poll reads Alexa once a minute, and neither a
+        start nor a track change reliably sends an event with a position in it.
+        Measured 2026-12-22: the next track went unnoticed for 24 seconds, and a
+        start ran 4 to 5 seconds ahead of the sound for 20. Alexa's own requests
+        mark both moments, so each costs one read.
+        """
+        if self._timed_read is not None:
+            self._timed_read.cancel()
+        title = self._polled_title
+        delay, reads, gap = START_READ_SECONDS, START_READS, START_REREAD_SECONDS
+        if not starting:
+            length = getattr(self._attr_current_media, "duration", None) or 0
+            position = (self._attr_elapsed_time or 0.0) + self._stream_offset_s + (
+                time.time() - (self._attr_elapsed_time_last_updated or time.time()))
+            delay = max(0.0, length - position) + BOUNDARY_READ_SECONDS
+            reads, gap = BOUNDARY_READS, BOUNDARY_READ_SECONDS
+
+        async def run() -> None:
+            try:
+                await asyncio.sleep(delay)
+                for _ in range(reads):
+                    self._past_end = not starting
+                    try:
+                        await self.poll(force=True)
+                    finally:
+                        self._past_end = False
+                    done = (not self._starting if starting
+                            else self._polled_title != title)
+                    if done or self._attr_playback_state != PlaybackState.PLAYING:
+                        return
+                    await asyncio.sleep(gap)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                self.logger.debug("boundary read failed: %s", err)
+
+        self._timed_read = asyncio.create_task(run())
+
     def _report_position(self, seconds: float) -> None:
         """Record where Alexa is, in the units Music Assistant expects.
 
@@ -899,9 +971,17 @@ class MaAlexaPlayer(Player):
         text = custom_command(alias, label, self.group_name or None)
         self.logger.debug("run_custom on %s: %s", self.speaker.device_serial_number, text)
         sent_at = time.monotonic()
+        self._intent = "play"
+        self._starting = True
+        self._play_sent_at = sent_at
         await self._timed("run_custom", self._send_play(text))
 
         self._attr_current_media = media
+        # Whatever the speaker played before, this is Music Assistant's queue
+        # now. Left on "alexa", the queue reads as idle until the next poll.
+        self._attr_active_source = self.player_id
+        self._attr_source_list = []
+        self._play_sent_at = time.monotonic()
         self._played_at = time.monotonic()
         self._intent = "play"
         self._attr_elapsed_time = 0
@@ -1026,42 +1106,74 @@ class MaAlexaPlayer(Player):
         return offset
 
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
-        """Append a track Alexa was not handed at play_media, and nothing else.
+        """Make the published queue agree with Music Assistant about what is next.
 
         Alexa was handed the whole list at play_media and advances it itself,
-        so a track already in that list needs no action here. A track added to
-        the queue afterwards (a DLNA control point names the next track only
-        once the current one is playing) is appended to the published queue, so
-        Alexa's next GetNextItem finds it without a re-Initiate.
+        so when the track after the one it holds is already the right one there
+        is nothing to do. When it is not (a DLNA control point names the next
+        track only once the current one is playing, and names another if its
+        queue is edited), everything Alexa has not been handed yet is replaced
+        with what Music Assistant has queued. Its next GetNextItem finds that,
+        without a re-Initiate.
         """
         content_id = getattr(self, "_published_content_id", "")
         provider = self.provider_instance
-        known = provider._published_items.get(content_id) or {}
-        if not content_id or media.queue_item_id in known.values():
+        if not content_id:
             return
-        item = self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
-        if item is None:
+        queues = self.mass.player_queues
+        if queues.get_item(media.source_id, media.queue_item_id) is None:
             return
-        tracks, ids_to_items = provider.publish_tracks([item])
+        items = queues.items(media.source_id)
+        start = next(i for i, item in enumerate(items)
+                     if item.queue_item_id == media.queue_item_id)
+        tracks, ids_to_items = provider.publish_tracks(items[start:start + 1])
         if not tracks:
             return
         from . import queue_api
 
         token = content_id.split(":", 1)[-1]
-        prepared = [t if isinstance(t, dict) else str(t) for t in tracks]
-        record = await asyncio.get_running_loop().run_in_executor(
-            None, lambda: queue_api.append_to_queue(token, prepared))
+        known = dict(provider._published_items.get(content_id) or {})
+        wanted = next(iter(ids_to_items), "")
+        published = [str(s.get("id") or "") for s in queue_api.resolve(token)]
+        served = queue_api.served_index(token)
+        loop = asyncio.get_running_loop()
+        if served is None:
+            # What Alexa holds is unknown, so the list can only be added to.
+            if media.queue_item_id in known.values():
+                return
+            record = await loop.run_in_executor(
+                None, lambda: queue_api.append_to_queue(token, tracks))
+            what = "appended"
+        else:
+            held = published[served:served + 1] == [wanted]
+            if held and known.get(wanted) == media.queue_item_id:
+                return  # Alexa already has it
+            if published[served + 1:served + 2] == [wanted]:
+                # The right song, possibly queued again under a new item id.
+                if wanted not in published[:served + 1]:
+                    known[wanted] = media.queue_item_id
+                    provider._published_items[content_id] = known
+                return
+            tracks, ids_to_items = provider.publish_tracks(items[start:])
+            record = await loop.run_in_executor(
+                None, lambda: queue_api.replace_upcoming(token, tracks))
+            kept = set(published[:served + 1])
+            known = {k: v for k, v in known.items() if k in kept}
+            what = "next is now"
         if record is None:
             self.logger.warning("enqueue: published queue %s is gone", content_id)
             return
-        known.update(ids_to_items)
-        provider._published_items[content_id] = known
-        self.logger.info("enqueue: appended %s to %s (%d tracks)",
-                         item.name, content_id, len(record["tracks"]))
+        # What Alexa holds keeps its item: a song queued again behind itself
+        # shares an id with the one playing.
+        provider._published_items[content_id] = {**ids_to_items, **known}
+        self.logger.info("enqueue: %s %s in %s (%d tracks)", what,
+                         media.title or wanted, content_id, len(record["tracks"]))
 
     async def play(self) -> None:
         self.provider_instance.note_transport()
         await self._timed("play", self.state_api.play())
+        # Time spent paused was not played.
+        self._attr_elapsed_time_last_updated = time.time()
         self._attr_playback_state = PlaybackState.PLAYING
         self.update_state()
         self._resync_soon()
@@ -1072,6 +1184,9 @@ class MaAlexaPlayer(Player):
     async def pause(self) -> None:
         self.provider_instance.note_transport()
         await self._timed("pause", self.state_api.pause())
+        # The stored position is as old as the last tick, and is no longer
+        # carried forward once the state says paused.
+        self._advance_position()
         self._attr_playback_state = PlaybackState.PAUSED
         self.update_state()
         self._resync_soon()
@@ -1237,16 +1352,29 @@ class MaAlexaPlayer(Player):
                 return PlaybackState.IDLE
             self._played_at = time.monotonic()
             self._intent = "play"
+            if self._attr_playback_state == PlaybackState.PAUSED:
+                # Resumed by voice. Time spent paused was not played.
+                self._attr_elapsed_time_last_updated = time.time()
             return PlaybackState.PLAYING
         if state in PAUSED_STATES:
+            since = time.monotonic() - self._play_sent_at
+            if self._intent == "play" and (
+                    since <= START_SETTLE_SECONDS
+                    or (self._starting and since <= START_LIMIT_SECONDS)):
+                return None  # the stream being replaced, or the new one buffering
             # Only a stop turns a reported PAUSED into idle. Inferring that
             # from timestamps was wrong twice: a boolean raced, and comparing
             # a stop time against a play time still said "stopped" for a group
             # that had since been asked to pause, because a pause is not a
             # play and never moved the play clock. The intent is a third thing
             # and is now recorded as one.
-            return (PlaybackState.IDLE if self._intent == "stop"
-                    else PlaybackState.PAUSED)
+            if self._intent == "stop":
+                return PlaybackState.IDLE
+            # Bring the position up to now while the state still says playing:
+            # a pause by voice arrives here, and the next read of the real
+            # position can be a minute away. A no-op once paused.
+            self._advance_position()
+            return PlaybackState.PAUSED
         if state in IDLE_STATES:
             return PlaybackState.IDLE
         return None
@@ -1285,7 +1413,7 @@ class MaAlexaPlayer(Player):
         anything newer, not just by another of its own kind; otherwise it is
         not converging on what was asked for, it is arguing with it.
         """
-        for attr in ("_transport_confirm", "_play_confirm"):
+        for attr in ("_transport_confirm", "_play_confirm", "_timed_read"):
             if (task := getattr(self, attr, None)) is not None:
                 task.cancel()
                 setattr(self, attr, None)
@@ -1930,6 +2058,7 @@ class MaAlexaPlayer(Player):
         the poll, which for a queue this provider published reports back exactly
         what it was handed.
         """
+        self._read_at_boundary(starting=self._authoritative_qiid is None)
         changed = queue_item_id != self._authoritative_qiid
         self._authoritative_qiid = queue_item_id
         self._authoritative_at = self._authoritative_seen = time.monotonic()
@@ -1962,6 +2091,22 @@ class MaAlexaPlayer(Player):
         """
         return (self._authoritative_qiid is not None
                 and time.monotonic() - self._authoritative_seen < AUTHORITY_TTL_S)
+
+    def _item_after_marker(self, title: str) -> str | None:
+        """The queue item after the marker, if Alexa's title names it and not
+        the marker's own track."""
+        if not self._authoritative_qiid or not title or self._authority_matches(title):
+            return None
+        try:
+            items = list(self.mass.player_queues.items(self.player_id) or ())
+        except Exception:
+            return None
+        for item, following in zip(items, items[1:]):
+            if item.queue_item_id == self._authoritative_qiid:
+                if title.strip().lower() in _queue_item_titles(following):
+                    return following.queue_item_id
+                return None
+        return None
 
     def _authority_matches(self, title: str) -> bool:
         """Whether the reported title is consistent with the placed item.
@@ -2138,6 +2283,8 @@ class MaAlexaPlayer(Player):
         self.logger.debug("progress on %s: %r", self.name, progress)
         elapsed = progress.get("mediaProgress")
         if isinstance(elapsed, (int, float)):
+            if state in PLAYING_STATES and elapsed > self._stream_offset_s + 0.5:
+                self._starting = False
             self._report_position(float(elapsed))
 
         if not title:
@@ -2168,7 +2315,14 @@ class MaAlexaPlayer(Player):
         # player -- a voice command, or a session that outlived a restart -- does
         # the poll fall back to a title match, and that match now refuses an
         # ambiguous hit rather than guessing.
-        if self._authority_fresh() and (
+        if self._past_end and (following := self._item_after_marker(title)):
+            # Alexa asks for the next item just before the current one ends, so
+            # the marker is at its freshest exactly when it goes out of date.
+            self._authoritative_qiid = following
+            self._authoritative_at = time.monotonic()
+            matched, external = following, False
+            self._authoritative_seen = time.monotonic()
+        elif self._authority_fresh() and (
                 time.monotonic() - self._authoritative_at <= AUTHORITY_SETTLE_S
                 or self._authority_matches(title)):
             matched = self._authoritative_qiid
