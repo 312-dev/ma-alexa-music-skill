@@ -723,7 +723,7 @@ def _library_shuffle_id() -> str:
 def _library_intent(spoken: str) -> str | None:
     """Map a whole-library or favorites phrase to its native content id.
 
-    Returns `rnd:all` for the library, `star` for favorites, or None when the
+    Returns `rnd:all:<seed>` for the library, `star` for favorites, or None when the
     words are a real title to search for. Normalized the way match_playlist
     normalizes: casing is never reliable off speech, and punctuation ("songs I
     like." with a trailing period) arrives attached, so both are stripped

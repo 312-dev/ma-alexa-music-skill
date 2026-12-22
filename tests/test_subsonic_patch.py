@@ -20,8 +20,16 @@ _LOG = logging.getLogger("test.subsonic_patch")
 class _UnfixedProvider:
     """Stands in for an MA that still fetches lyrics per track."""
 
+    # Each references get_track_lyrics, the string already_fixed() scans the source for.
     async def get_playlist_tracks(self, prov_playlist_id, page=0):
-        # references get_track_lyrics -- the string already_fixed() scans the source for
+        _ = self.get_track_lyrics
+        return []
+
+    async def search(self, search_query, media_types, limit=20):
+        _ = self.get_track_lyrics
+        return []
+
+    async def get_artist_toptracks(self, prov_artist_id):
         _ = self.get_track_lyrics
         return []
 
@@ -32,19 +40,42 @@ class _FixedProvider:
     async def get_playlist_tracks(self, prov_playlist_id, page=0):
         return []
 
+    async def search(self, search_query, media_types, limit=20):
+        return []
+
+    async def get_artist_toptracks(self, prov_artist_id):
+        return []
+
+
+class _PartlyFixedProvider(_FixedProvider):
+    """Stands in for an MA where only search still fetches lyrics."""
+
+    async def search(self, search_query, media_types, limit=20):
+        _ = self.get_track_lyrics
+        return []
+
+
+PATCHED = [name for name, _replacement, _why in subsonic_patch._PATCHES]
+
+
+def _methods(cls: type) -> dict[str, object]:
+    return {name: getattr(cls, name) for name in PATCHED}
+
 
 @pytest.fixture(autouse=True)
 def _isolate_patch_state():
     """Guarantee each test starts and ends with the fakes and module state clean."""
-    saved = {
-        _UnfixedProvider: _UnfixedProvider.get_playlist_tracks,
-        _FixedProvider: _FixedProvider.get_playlist_tracks,
-    }
-    subsonic_patch._ORIGINAL = None
+    fakes = (_UnfixedProvider, _FixedProvider, _PartlyFixedProvider)
+    saved = {cls: dict(vars(cls)) for cls in fakes}
+    subsonic_patch._ORIGINALS.clear()
     yield
-    for cls, meth in saved.items():
-        cls.get_playlist_tracks = meth
-    subsonic_patch._ORIGINAL = None
+    for cls, before in saved.items():
+        for name in PATCHED:
+            if name in before:
+                setattr(cls, name, before[name])
+            elif name in vars(cls):
+                delattr(cls, name)
+    subsonic_patch._ORIGINALS.clear()
 
 
 def _use(monkeypatch: pytest.MonkeyPatch, cls: type) -> None:
@@ -53,15 +84,23 @@ def _use(monkeypatch: pytest.MonkeyPatch, cls: type) -> None:
 
 def test_apply_then_restore_round_trips(monkeypatch: pytest.MonkeyPatch) -> None:
     _use(monkeypatch, _UnfixedProvider)
-    original = _UnfixedProvider.get_playlist_tracks
+    originals = _methods(_UnfixedProvider)
 
     assert subsonic_patch.apply(_LOG) is True
-    assert subsonic_patch.is_applied() is True
-    assert _UnfixedProvider.get_playlist_tracks is not original
+    assert all(subsonic_patch.is_applied(name) for name in PATCHED)
 
     subsonic_patch.restore(_LOG)
-    assert subsonic_patch.is_applied() is False
-    assert _UnfixedProvider.get_playlist_tracks is original
+    assert not any(subsonic_patch.is_applied(name) for name in PATCHED)
+    assert _methods(_UnfixedProvider) == originals
+
+
+def test_a_partly_fixed_ma_is_patched_only_where_it_needs_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use(monkeypatch, _PartlyFixedProvider)
+
+    assert subsonic_patch.apply(_LOG) is True
+    assert [n for n in PATCHED if subsonic_patch.is_applied(n)] == ["search"]
 
 
 def test_apply_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:

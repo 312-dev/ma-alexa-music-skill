@@ -68,6 +68,8 @@ async def _fast_get_playlist_tracks(
         len(result),
     )
     return result
+
+
 async def _fast_search(
     self: Any, search_query: str, media_types: list[Any], limit: int = 20
 ) -> Any:

@@ -197,15 +197,20 @@ def armed_skill(monkeypatch):
     store.update(skill_id="amzn1.ask.skill.test", enabled=True,
                  reactive_armed=True, reactive_misses=0, reactive_cycled_at=0.0)
     monkeypatch.setattr(smapi_rest, "connected", lambda: True)
-    cycles = []
+    repairs = []
     monkeypatch.setattr(
-        setup_ops, "cycle_enablement",
-        lambda skill_id: (cycles.append(skill_id),
+        setup_ops, "refresh_binding",
+        lambda skill_id: (repairs.append(skill_id),
                           setup_ops.Outcome(True, "Re-provisioned."))[1])
-    return cycles
+
+    def unlinks_the_account(_skill_id):
+        raise AssertionError("cycling enablement drops the account link")
+
+    monkeypatch.setattr(setup_ops, "cycle_enablement", unlinks_the_account)
+    return repairs
 
 
-def test_a_run_of_misses_triggers_exactly_one_cycle(isolated, armed_skill):
+def test_a_run_of_misses_triggers_exactly_one_repair(isolated, armed_skill):
     write_capture(isolated, 400, SEARCH)
     write_capture(isolated, 300, SEARCH)
     log = FakeLog()
@@ -243,10 +248,10 @@ def test_a_miss_that_playback_followed_is_not_part_of_a_run(isolated, armed_skil
     assert armed_skill == [], "only the newest miss is outstanding"
 
 
-def test_further_misses_do_not_cycle_again(isolated, armed_skill):
-    """A cause the cycle cannot fix must not be retried on every request.
+def test_further_misses_do_not_repair_again(isolated, armed_skill):
+    """A cause the repair cannot fix must not be retried on every request.
 
-    Without this the reactor would churn the enablement against Amazon's rate
+    Without this the reactor would keep re-putting the manifest against Amazon's rate
     limits for as long as the real fault lasted.
     """
     write_capture(isolated, 400, SEARCH)

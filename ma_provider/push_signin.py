@@ -5,9 +5,8 @@ needs Music Assistant's webserver and its authentication helper, so it is kept
 as thin as it can be and holds no logic worth testing in isolation.
 
 The flow is deliberately the one Music Assistant's own alexa provider uses,
-step for step: an ACTION entry in the provider settings opens a popup,
-`AuthenticationHelper` waits for it to come back, and alexapy's `AlexaProxy`
-serves Amazon's real login pages through a route on MA's webserver so a captcha
+step for step: a setup flow opens the login as an external step and waits for
+it to come back, and alexapy's `AlexaProxy` serves Amazon's real login pages through a route on MA's webserver so a captcha
 or a two-factor prompt can be answered by hand.
 
 Two reasons to copy it rather than invent something. It is a flow the operator

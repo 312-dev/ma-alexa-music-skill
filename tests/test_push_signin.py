@@ -13,6 +13,13 @@ and this has to hold on its own if the guess is wrong.
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import sys
+import types
+
+import pytest
+
 from ma_provider import push_signin
 
 # The real structure, from the live page on 2026-08-03. Both forms carry inputs
@@ -89,9 +96,6 @@ def test_the_modifier_is_ordered_after_autofill():
         async def change_host_url(self, url):
             self.modifiers = {}
 
-    import asyncio
-    import logging
-
     class FakeLogin:
         start_url = "https://www.amazon.com/ap/register?openid.oa2.scope=x"
 
@@ -123,26 +127,86 @@ def _ma_catch_all_matches(registered: dict[str, object], method: str,
     return False
 
 
-def test_every_page_amazons_login_can_visit_is_routed():
-    """The 404 that ended a working sign-in.
+@pytest.fixture
+def signin_routes(monkeypatch):
+    """Run the real sign_in against stand-ins, as far as opening the browser.
 
-    A two-factor challenge lands on /ap/cvf/verify. With only the base path and
-    /ap/signin/* registered -- which is what Music Assistant's own alexa
-    provider does -- that is a dead end in the middle of a flow that had
-    otherwise succeeded.
+    Returns the routes that were live at that moment and those left afterwards.
     """
-    registered = {f"*.{push_signin.PROXY_WILDCARD}": object()}
+    class StepExpiredError(Exception):
+        pass
+
+    class FakeLogin:
+        start_url = "https://www.amazon.com/ap/register?a=1"
+
+        def __init__(self, **_kw):
+            pass
+
+    class FakeProxy:
+        def __init__(self, _login, _url):
+            self.modifiers = {}
+
+        async def change_host_url(self, _url):
+            pass
+
+    monkeypatch.setitem(sys.modules, "alexapy", types.SimpleNamespace(
+        AlexaLogin=FakeLogin, AlexaProxy=FakeProxy))
+    for name in ("music_assistant", "music_assistant.models"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "music_assistant.models.setup_flow",
+                        types.SimpleNamespace(StepExpiredError=StepExpiredError))
+
+    async def close_quietly(_login):
+        pass
+
+    monkeypatch.setattr(push_signin.push_auth, "close_quietly", close_quietly)
+
+    registered: dict[str, object] = {}
+    live: dict[str, object] = {}
+
+    def register(path, handler, method="*"):
+        registered[f"{method}.{path}"] = handler
+        return lambda: registered.pop(f"{method}.{path}")
+
+    async def external(_url, **_kw):
+        live.update(registered)
+        raise StepExpiredError
+
+    state = asyncio.run(push_signin.sign_in(
+        types.SimpleNamespace(flow_id="flow1", external=external,
+                              callback_url="http://ma.test/callback"),
+        types.SimpleNamespace(webserver=types.SimpleNamespace(
+            base_url="http://ma.test", register_dynamic_route=register)),
+        None, url="", email="", password="", otp_secret="", cookie_path="",
+        logger=logging.getLogger("test")))
+    assert state.needs_login, state.detail
+    return live, registered
+
+
+def test_every_page_amazons_login_can_visit_is_routed(signin_routes):
+    """A page with no route is a 404 in the middle of a working sign-in.
+
+    A two-factor challenge lands on /ap/cvf/verify, which registering only the
+    base path and /ap/signin/* would miss.
+    """
+    live, _ = signin_routes
 
     for method, path in (
-        ("GET", "/ma_alexa/auth/proxy/"),
-        ("GET", "/ma_alexa/auth/proxy/ap/signin"),
-        ("POST", "/ma_alexa/auth/proxy/ap/signin/146-931"),
-        ("GET", "/ma_alexa/auth/proxy/ap/cvf/verify"),
-        ("POST", "/ma_alexa/auth/proxy/ap/cvf/verify"),
-        ("GET", "/ma_alexa/auth/proxy/ap/mfa"),
-        ("POST", "/ma_alexa/auth/proxy/errors/validateCaptcha"),
+        ("GET", "/ma_alexa/auth/proxy/flow1/"),
+        ("GET", "/ma_alexa/auth/proxy/flow1/ap/signin"),
+        ("POST", "/ma_alexa/auth/proxy/flow1/ap/signin/146-931"),
+        ("GET", "/ma_alexa/auth/proxy/flow1/ap/cvf/verify"),
+        ("POST", "/ma_alexa/auth/proxy/flow1/ap/cvf/verify"),
+        ("GET", "/ma_alexa/auth/proxy/flow1/ap/mfa"),
+        ("POST", "/ma_alexa/auth/proxy/flow1/errors/validateCaptcha"),
     ):
-        assert _ma_catch_all_matches(registered, method, path), f"{method} {path}"
+        assert _ma_catch_all_matches(live, method, path), f"{method} {path}"
+
+
+def test_the_route_is_gone_once_the_sign_in_ends(signin_routes):
+    _, left_behind = signin_routes
+
+    assert left_behind == {}
 
 
 def test_the_old_two_route_registration_would_have_missed_it():
@@ -155,11 +219,12 @@ def test_the_old_two_route_registration_would_have_missed_it():
     assert not _ma_catch_all_matches(old, "POST", "/ma_alexa/auth/proxy/ap/cvf/verify")
 
 
-def test_the_wildcard_does_not_swallow_unrelated_paths():
-    registered = {f"*.{push_signin.PROXY_WILDCARD}": object()}
+def test_the_wildcard_does_not_swallow_unrelated_paths(signin_routes):
+    live, _ = signin_routes
 
-    assert not _ma_catch_all_matches(registered, "GET", "/api/players")
-    assert not _ma_catch_all_matches(registered, "GET", "/ma_alexa/other")
+    assert not _ma_catch_all_matches(live, "GET", "/api/players")
+    assert not _ma_catch_all_matches(live, "GET", "/ma_alexa/other")
+    assert not _ma_catch_all_matches(live, "GET", "/ma_alexa/auth/proxy/flow2/ap/signin")
 
 
 def test_the_pkce_query_survives_the_path_change():

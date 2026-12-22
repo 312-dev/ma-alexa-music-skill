@@ -221,18 +221,52 @@ def test_favorites_reads_favorited_library_tracks():
     assert [s["title"] for s in songs] == ["Fav"]
 
 
-def test_library_sample_reads_a_bounded_stable_slice():
-    library_items = _AsyncMethod(lambda **kw: [_track("nav://track/1", "Lib")])
-    mass = _mass_with(tracks=types.SimpleNamespace(library_items=library_items))
+def _library_of(count, *, duration):
+    """An MA whose library holds `count` tracks, with ids 1 to `count`."""
+    rows = [{"item_id": n, "duration": duration} for n in range(1, count + 1)]
+
+    def library_items(**kw):
+        (clause,) = kw["extra_query_parts"]
+        ids = clause.partition("IN (")[2].rstrip(")").split(",")
+        return [_track(f"nav://track/{n}", f"Song {n}") for n in ids]
+
+    mass = _mass_with(tracks=types.SimpleNamespace(
+        library_items=_AsyncMethod(library_items)))
+    mass.music.database = types.SimpleNamespace(
+        get_rows_from_query=_AsyncMethod(lambda *_a, **_k: rows))
+    return mass
+
+
+def test_library_sample_stops_at_the_target_playtime():
+    length = ma_resolve.LIBRARY_TARGET_SECONDS // 10
+    mass = _library_of(200, duration=length)
 
     with _Loop() as loop:
-        songs = ma_resolve.library_sample(mass, loop)
+        songs = ma_resolve.library_sample(mass, loop, seed="a")
 
-    (_, kwargs), = library_items.calls
-    assert kwargs["favorite"] is None
-    assert kwargs["limit"] == ma_resolve.LIBRARY_SAMPLE
-    assert kwargs["order_by"] == "sort_name"
-    assert [s["title"] for s in songs] == ["Lib"]
+    wanted = -(-ma_resolve.LIBRARY_TARGET_SECONDS // length)
+    assert len(songs) == wanted
+    assert len({s["title"] for s in songs}) == wanted
+
+
+def test_library_sample_is_the_same_for_a_seed_and_different_for_another():
+    """Alexa sends back a position in the queue, so the queue must rebuild identically."""
+    mass = _library_of(200, duration=ma_resolve.LIBRARY_TARGET_SECONDS // 10)
+
+    with _Loop() as loop:
+        first = ma_resolve.library_sample(mass, loop, seed="a")
+        again = ma_resolve.library_sample(mass, loop, seed="a")
+        other = ma_resolve.library_sample(mass, loop, seed="b")
+
+    assert first == again
+    assert {s["title"] for s in first} != {s["title"] for s in other}
+
+
+def test_library_sample_takes_tracks_with_no_known_length():
+    mass = _library_of(5, duration=0)
+
+    with _Loop() as loop:
+        assert len(ma_resolve.library_sample(mass, loop, seed="a")) == 5
 
 
 # --- core.resolve_tracks routing (Subsonic vs MA) ---------------------------
