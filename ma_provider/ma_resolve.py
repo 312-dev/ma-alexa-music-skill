@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import random
 from typing import TYPE_CHECKING, Any
 
 from .stream_ref import MA_ID_PREFIX, encode_ref, is_live
@@ -31,13 +32,24 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# A whole-library or favorites pool is bounded the way the Subsonic path bounds
-# `random_songs(50)`: a queue is re-derived from its content id on every
-# GetNextItem, so the pool must be a fixed, deterministically ordered slice
-# rather than an unbounded or randomly ordered read. The shuffle a listener
-# hears is applied on top, per queue, by `queuestate`.
+# A queue is re-derived from its content id on every GetNextItem, and again
+# after a cache eviction or a restart, so any pool has to be reproducible from
+# the content id alone -- the item id Alexa echoes back is a play-order index,
+# and an index has to name the same track every time. The play order a listener
+# hears is a separate shuffle applied on top, per queue, by `queuestate`.
+#
+# Favorites and per-genre pools take a bounded, deterministically ordered slice
+# (`order_by="sort_name"`). The whole-library shuffle instead draws a seeded
+# random slice sized to a target playtime, so "shuffle my library" plays a
+# different part of the collection each time it is asked -- see `library_sample`.
 LIBRARY_SAMPLE = 200
 FAVORITES_LIMIT = 500
+# Roughly how much playtime a whole-library shuffle queues before it repeats.
+LIBRARY_TARGET_SECONDS = 24 * 3600
+# The library table `library_sample` reads ids and lengths from. Hardcoded
+# rather than imported from music_assistant.constants so this module still loads
+# in the standalone deployment, which has no music_assistant on the path.
+LIBRARY_TABLE = "tracks"
 
 
 def is_ma_native(ident: str) -> bool:
@@ -205,9 +217,65 @@ def favorites(mass: MusicAssistant,
 
 
 def library_sample(mass: MusicAssistant,
-                   loop: asyncio.AbstractEventLoop) -> list[dict]:
-    """A bounded, stable slice of the whole library, for `rnd:all` in MA mode."""
-    return _library(mass, loop, favorite=None, limit=LIBRARY_SAMPLE)
+                   loop: asyncio.AbstractEventLoop,
+                   *, seed: str = "") -> list[dict]:
+    """A seeded random slice of the whole library, ~LIBRARY_TARGET_SECONDS long.
+
+    Random rather than the alphabetical head, so each "shuffle my library" plays
+    a different part of the collection. Deterministic in `seed`, which rides in
+    the content id (one is minted per request): the queue is re-derived from
+    that id on every GetNextItem, so re-deriving after a cache eviction or a
+    restart has to rebuild the identical pool, or the play-order index the id
+    carries would name a different track.
+    """
+    def gather(coro: Any) -> Any:
+        return asyncio.run_coroutine_threadsafe(coro, loop).result()
+
+    # (id, length) for the whole library, cheaply: the slim summary row carries
+    # a per-track subquery for provider mappings, artists and album, and all this
+    # needs to size and sample the pool is the id and the duration. Ordered by id
+    # so the seeded sample over the list is stable across reads.
+    try:
+        rows = gather(mass.music.database.get_rows_from_query(
+            f"SELECT item_id, duration FROM {LIBRARY_TABLE} ORDER BY item_id",
+            {}, limit=10_000_000))
+    except Exception:
+        logger.exception("MA library id read failed")
+        return []
+    catalogue = [(str(r["item_id"]), int(r["duration"] or 0)) for r in rows]
+    if not catalogue:
+        return []
+
+    # Shuffle by the seed, then take from the front until the target playtime is
+    # reached, so the pool averages the target however long its tracks run. A
+    # track with no stored length counts as the library average, so it can still
+    # enter the pool without ending the walk early on a zero.
+    lengths = [d for _, d in catalogue if d > 0]
+    average = (sum(lengths) // len(lengths)) if lengths else 1
+    shuffled = list(catalogue)
+    random.Random(seed).shuffle(shuffled)
+    picked: list[str] = []
+    total = 0
+    for item_id, duration in shuffled:
+        picked.append(item_id)
+        total += duration or average
+        if total >= LIBRARY_TARGET_SECONDS:
+            break
+
+    # Full records for just those ids, in one query: song_from_track needs the
+    # provider mappings the slim row omits. The ids are Music Assistant's own
+    # integer keys, read out of its database a few lines up, so the IN list is
+    # built straight from them.
+    ids = ",".join(picked)
+    try:
+        tracks = gather(mass.music.tracks.library_items(
+            favorite=None, summary=False, limit=len(picked),
+            extra_query_parts=[f"{LIBRARY_TABLE}.item_id IN ({ids})"]))
+    except Exception:
+        logger.exception("MA library sample fetch failed")
+        return []
+    songs = [song_from_track(t, mass) for t in tracks if t]
+    return [s for s in songs if s]
 
 
 # --- private ----------------------------------------------------------------

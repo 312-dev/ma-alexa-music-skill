@@ -55,6 +55,17 @@ ACTION_TEARDOWN = "action_teardown"
 # actions share.
 ACTION_SETUP = "action_setup"
 
+# Heading for the flat recovery section on the options page (see
+# maintenance_entries). Capitalised on purpose: the frontend drops a category
+# literally named "advanced", so the fold behind Show-advanced is done with the
+# per-entry advanced flag, not with the heading.
+MAINTENANCE_CATEGORY = "Maintenance"
+
+# Mint a fresh account-link passphrase, retiring the old one. Handled by the
+# provider directly (it writes provider config and updates the live endpoint),
+# not through maintenance_run's worker-thread path.
+ACTION_REGENERATE_PASSPHRASE = "action_regenerate_passphrase"
+
 # The four steps that are genuine prerequisites, answered by fields and consent
 # rather than by anything Music Assistant can run, and the four that are provisioning
 # operations the orchestrator folds into one press.
@@ -290,9 +301,12 @@ def _step_entries(key: str, state: dict, done: dict[str, bool],
     """
     if key == "server":
         built = [_status(
-            "Configured. Music Assistant streams every track from this server."
+            "Configured. Used as the library only when you are not reading the "
+            "catalog from Music Assistant; with catalog providers picked it is "
+            "ignored."
             if done["server"] else
-            "Fill in the music server URL, username and password above.",
+            "Optional. Fill in a music server URL, username and password above "
+            "only to run without Music Assistant's own catalog.",
             key, category, hidden)]
         # Configured is not the same as reachable, and the difference does not
         # surface until Alexa is asked for something and gets silence.
@@ -537,6 +551,124 @@ def _enable_entries(done: dict[str, bool], category: str,
         if text := _result_label(ACTION_TEARDOWN):
             built.append(_status(text, "teardown_result", category, hidden))
     return built
+
+
+# --------------------------------------------------------------------------
+# the flat recovery section (options page)
+# --------------------------------------------------------------------------
+
+
+def maintenance_entries(
+    state: dict | None = None, *, has_passphrase: bool = False
+) -> list[ConfigEntry]:
+    """The recovery actions, as a flat section rather than a numbered rail.
+
+    The setup flow (setup_flow.py) owns building the skill up; these are the
+    reverse operations a working install occasionally needs. They live on the
+    always-available options page so they can be reached without walking a
+    linear wizard, folded behind the Show-advanced toggle because they are rare
+    and each undoes something.
+
+    Every state gate here is a local read -- the recorded skill id, whether a
+    refresh token is stored, the enabled flag -- so rendering the options page
+    stays free of the SMAPI round trips the old rail made on every load. The one
+    network check, whether the skill still exists, is deferred to the button
+    press in maintenance_run. ``has_passphrase`` is passed in by the provider
+    (the passphrase lives in encrypted provider config, not this local state).
+
+    Teardown is deliberately absent: deleting the skill and its catalogs needs
+    a typed confirmation, which an options-page action cannot collect (Music
+    Assistant hands handle_config_action the action id alone), so it stays a
+    setup-flow step.
+
+    :param state: The setup state, loaded if not supplied.
+    :param has_passphrase: Whether an account-link passphrase has been minted,
+        which gates the regenerate action.
+    """
+    current = store.load() if state is None else state
+    recorded = setup_ops.skill_id(current)
+    connected = smapi_rest.connected()
+    enabled = bool(current.get("enabled"))
+
+    cat = MAINTENANCE_CATEGORY
+    built: list[ConfigEntry] = []
+    if not (recorded or connected or enabled or has_passphrase):
+        return built
+
+    built.append(_status(
+        "Recovery actions for an existing install. Setting the skill up lives "
+        "in the Reconfigure wizard, not here.",
+        "maintenance", cat, False, advanced=True))
+
+    if connected:
+        built.append(_action(
+            ACTION_DISCONNECT_AMAZON, "Disconnect from Amazon",
+            "Deletes the stored refresh token. The skill and catalogs on "
+            "Amazon are left alone; reconnect from the Reconfigure wizard.",
+            cat, False, advanced=True))
+        if text := _result_label(ACTION_DISCONNECT_AMAZON):
+            built.append(_status(text, "disconnect_result", cat, False,
+                                 advanced=True))
+
+    if enabled:
+        built.append(_action(
+            ACTION_DISABLE, "Disable the skill",
+            "Alexa stops routing to it and answers from your default music "
+            "provider instead. The skill and catalogs are left alone; "
+            "re-enable from the Reconfigure wizard.",
+            cat, False, advanced=True))
+        if text := _result_label(ACTION_DISABLE):
+            built.append(_status(text, "disable_result", cat, False,
+                                 advanced=True))
+
+    if recorded:
+        built.append(_action(
+            ACTION_FORGET_SKILL, "Discard the skill record",
+            f"Forgets this service's record of skill {recorded}. Use it only "
+            "after the skill has been deleted in the Amazon developer console: "
+            "it refuses to run while the skill still exists, so it cannot "
+            "strand a live skill.", cat, False, advanced=True))
+        if text := _result_label(ACTION_FORGET_SKILL):
+            built.append(_status(text, "forget_result", cat, False,
+                                 advanced=True))
+
+    if has_passphrase:
+        built.append(_action(
+            ACTION_REGENERATE_PASSPHRASE, "Regenerate the link passphrase",
+            "Mints a new account-link passphrase and retires the old one, so a "
+            "leaked passphrase can no longer link a new Alexa. Devices already "
+            "linked keep working; only new links need the new passphrase.",
+            cat, False, advanced=True))
+        if text := _result_label(ACTION_REGENERATE_PASSPHRASE):
+            built.append(_status(text, "regenerate_result", cat, False,
+                                 advanced=True))
+
+    return built
+
+
+def maintenance_run(
+    action: str, values: dict, public_base: str = ""
+) -> setup_ops.Outcome:
+    """Run one maintenance action, guarding the one that can strand state.
+
+    Disconnect and disable are unconditionally safe, so they defer straight to
+    run(). Forgetting the skill record while the skill still exists on Amazon
+    would leave a live skill this service can no longer manage, so that one is
+    refused unless the skill is really gone. That existence check is the only
+    network call in the maintenance path, and it happens on the press, never on
+    the render.
+    """
+    if action == ACTION_FORGET_SKILL:
+        recorded = setup_ops.skill_id()
+        if recorded and setup_steps._skill_exists(recorded):
+            outcome = setup_ops.Outcome(
+                False,
+                f"Skill {recorded} still exists on Amazon. Disable it here, or "
+                "remove it from the Reconfigure wizard; discarding the record "
+                "now would strand it.")
+            remember(action, outcome)
+            return outcome
+    return run(action, values, public_base)
 
 
 # --------------------------------------------------------------------------

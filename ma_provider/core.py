@@ -49,21 +49,21 @@ import os
 import pathlib
 import random
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
 import uuid
 from collections import OrderedDict
 from collections.abc import Mapping
-from typing import Any
-from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from html import escape
 
 from . import access
 from . import logring
 from . import mastream_cache
-from . import mdns
 from . import oauth
 from . import queue_api
 from . import queuestate
@@ -632,14 +632,19 @@ def resolve_tracks(content_id: str) -> list[dict]:
             songs = queue_api.resolve(ident)
             cacheable = bool(songs)
         else:
-            # rnd:all and any unrecognised id: a shuffle of the whole library.
-            songs = (ma_resolve.library_sample(MASS, LOOP) if _ma_mode()
-                     else subsonic.random_songs(50))
+            # rnd:all[:seed] and any unrecognised id: a shuffle of the whole
+            # library. A per-request seed rides after "all:" so each shuffle is a
+            # different slice; library_sample is deterministic in it, so the pool
+            # survives the re-derive this function does on every GetNextItem.
+            seed = ident.partition(":")[2]
+            songs = (ma_resolve.library_sample(MASS, LOOP, seed=seed)
+                     if _ma_mode() else subsonic.random_songs(50))
     except Exception:
         logger.exception("resolve_tracks failed for %s", content_id)
         songs = []
 
     songs = [s for s in songs if s and s.get("id")]
+    logger.info("resolved %s -> %d track(s)", content_id, len(songs))
     if cacheable:
         _QUEUE_CACHE[content_id] = songs
         while len(_QUEUE_CACHE) > _QUEUE_CACHE_MAX:
@@ -703,6 +708,18 @@ _FAVORITES_PHRASES = frozenset({
 })
 
 
+def _library_shuffle_id() -> str:
+    """A content id for a fresh whole-library shuffle.
+
+    The random suffix is the seed `ma_resolve.library_sample` draws its slice
+    from, so each spoken "shuffle my library" plays a different part of the
+    collection. It is a single stable id for the queue it starts: Alexa echoes
+    the id back on every GetNextItem, so the seed, and the pool, stay fixed for
+    that queue's life.
+    """
+    return f"rnd:all:{uuid.uuid4().hex[:8]}"
+
+
 def _library_intent(spoken: str) -> str | None:
     """Map a whole-library or favorites phrase to its native content id.
 
@@ -721,12 +738,12 @@ def _library_intent(spoken: str) -> str | None:
     if not norm:
         return None
     if norm == "shuffle":
-        return "rnd:all"
+        return _library_shuffle_id()
     norm = re.sub(r"^(?:play|shuffle)\s+", "", norm)
     if norm in _FAVORITES_PHRASES:
         return "star"
     if norm in _LIBRARY_PHRASES:
-        return "rnd:all"
+        return _library_shuffle_id()
     return None
 
 
@@ -1180,7 +1197,29 @@ CONTENT_TYPES = {
 
 _DESCRIBE_CACHE: OrderedDict[str, tuple[str | None, str | None]] = OrderedDict()
 _DESCRIBE_CACHE_MAX = 8192
-_WARM_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="describe-warm")
+# Created lazily and torn down with the provider (see shutdown_pool), so a
+# reload does not leak the old threads and stack a second pool on top.
+_WARM_POOL: ThreadPoolExecutor | None = None
+_WARM_POOL_LOCK = threading.Lock()
+
+
+def _warm_pool() -> ThreadPoolExecutor:
+    global _WARM_POOL
+    with _WARM_POOL_LOCK:
+        if _WARM_POOL is None:
+            _WARM_POOL = ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="describe-warm"
+            )
+        return _WARM_POOL
+
+
+def shutdown_pool() -> None:
+    """Release the warm pool so a later use lazily builds a fresh one."""
+    global _WARM_POOL
+    with _WARM_POOL_LOCK:
+        pool, _WARM_POOL = _WARM_POOL, None
+    if pool is not None:
+        pool.shutdown(wait=False)
 
 
 def prewarm_artists() -> None:
@@ -1244,7 +1283,7 @@ def describe_content(prefix: str, native: str) -> tuple[str | None, str | None]:
     if key in _DESCRIBE_CACHE:
         _DESCRIBE_CACHE.move_to_end(key)
         return _DESCRIBE_CACHE[key]
-    _WARM_POOL.submit(_warm, key, prefix, native)
+    _warm_pool().submit(_warm, key, prefix, native)
     return None, None
 
 
@@ -1330,7 +1369,7 @@ def station_content(artist_id: str, spoken: str | None) -> dict:
     # artist, and Initiate follows about a second later. Warm it off the
     # request path so that second is spent usefully rather than on Amazon's
     # clock.
-    _WARM_POOL.submit(resolve_tracks, f"rad:{artist_id}")
+    _warm_pool().submit(resolve_tracks, f"rad:{artist_id}")
     return envelope(
         "Alexa.Media.Search",
         "GetPlayableContent.Response",
@@ -1341,6 +1380,24 @@ def station_content(artist_id: str, spoken: str | None) -> dict:
                     "type": "STATION",
                     "name": name_prop(f"{name} Radio"),
                     "art": art_block(cover),
+                },
+            }
+        },
+    )
+
+
+def _collection_response(content_id: str, name: str) -> dict:
+    """A GetPlayableContent answer handing Alexa a whole-collection queue."""
+    return envelope(
+        "Alexa.Media.Search",
+        "GetPlayableContent.Response",
+        {
+            "content": {
+                "id": content_id,
+                "metadata": {
+                    "type": "PLAYLIST",
+                    "name": name_prop(name),
+                    "art": art_block(None),
                 },
             }
         },
@@ -1360,6 +1417,11 @@ def handle_get_playable_content(payload: dict) -> dict:
     spoken = " ".join(
         str(a.get("value")) for a in attrs if a.get("value")
     ).strip()
+    # Logs what Alexa actually sent -- the transcribed value and any catalog
+    # entity it resolved against -- so a request that plays the wrong thing can
+    # be told apart from one Alexa mis-heard before it reaches us.
+    logger.info("GetPlayableContent request: spoken=%r attrs=%s", spoken,
+                [(a.get("type"), a.get("entityId"), a.get("value")) for a in attrs])
     by_entity = any(
         queue_api.is_handoff_entity(str(a.get("entityId") or "")) for a in attrs
     )
@@ -1443,6 +1505,15 @@ def handle_get_playable_content(payload: dict) -> dict:
                 },
             )
 
+    # Alexa tags a request for the user's own collection as a LIBRARY attribute
+    # (value "PERSONAL"), on its own for "shuffle my library" or alongside
+    # MEDIA_TYPE=TRACK for "shuffle my music". Either way it is the whole-library
+    # shuffle, not a track called "personal", so it is answered here rather than
+    # falling into the free-text search below, which would match a single title.
+    # A "... radio" request is excluded: a station seeds from a named artist.
+    if not station and any(a.get("type") == "LIBRARY" for a in attrs):
+        return _collection_response(_library_shuffle_id(), "My Library")
+
     # No catalog match: fall back to free-text search over whatever was said.
     usable = [a for a in attrs if a.get("value") and a.get("type") != "MEDIA_TYPE"]
     query = " ".join(a["value"] for a in usable).strip()
@@ -1475,27 +1546,14 @@ def handle_get_playable_content(payload: dict) -> dict:
     # loop, and stations seed from a named artist rather than the library, so a
     # "... station" request is deliberately excluded.
     if not station and (native := _library_intent(query)):
-        return envelope(
-            "Alexa.Media.Search",
-            "GetPlayableContent.Response",
-            {
-                "content": {
-                    "id": native,
-                    "metadata": {
-                        "type": "PLAYLIST",
-                        "name": name_prop(
-                            "My Favorites" if native == "star" else "My Library"
-                        ),
-                        "art": art_block(None),
-                    },
-                }
-            },
-        )
+        return _collection_response(
+            native, "My Favorites" if native == "star" else "My Library")
 
     cover = None
     if not query:
         # "play <provider name>" with no criteria: play something.
-        content_id, display, ctype = "rnd:all", "Your Library", "PLAYLIST"
+        content_id, display, ctype = (
+            _library_shuffle_id(), "Your Library", "PLAYLIST")
     elif preference == ["genre"]:
         content_id, display, ctype = f"gen:{query}", query, "GENRE"
     elif (match := match_playlist(query)) and preference[0] == "playlist":
@@ -1612,6 +1670,87 @@ def warm_continuation(content_id: str) -> None:
         logger.exception("continuation warm failed for %s", content_id)
 
 
+# -- stream prefetch ---------------------------------------------------------
+#
+# The Echo asks for a track's audio about a second after Initiate names it.
+# Opening Navidrome only then puts the round trips to the music server, and its
+# wait for the first bytes, between that request and any sound. Measured
+# 2026-12-12 with the music server 127ms away: 0.27 to 0.33s to open the
+# stream and a further 0.3s before the first chunk had been read, on every
+# track start. Opening it at Initiate hands the Echo's request a response that
+# is already open and already has audio waiting in it.
+#
+# One open response per song id, held for PREFETCH_SECONDS at most. A request
+# that carries a Range is never given one, because the response was opened
+# from byte zero.
+PREFETCH_SECONDS = 15.0
+_PREFETCH: dict[str, tuple[Future, float]] = {}
+_PREFETCH_LOCK = threading.Lock()
+
+
+def _close_prefetch(future: Future) -> None:
+    def close(done: Future) -> None:
+        with contextlib.suppress(Exception):
+            done.result().stream.close()
+    future.add_done_callback(close)
+
+
+def _drop_stale_prefetches() -> None:
+    now = time.monotonic()
+    with _PREFETCH_LOCK:
+        stale = [k for k, (_, at) in _PREFETCH.items() if now - at > PREFETCH_SECONDS]
+        dropped = [_PREFETCH.pop(k)[0] for k in stale]
+    for future in dropped:
+        _close_prefetch(future)
+
+
+def prefetch_stream(song_id: str) -> None:
+    """Start opening this song's stream, for the request that is about to come."""
+    _drop_stale_prefetches()
+    future: Future = Future()
+    with _PREFETCH_LOCK:
+        if song_id in _PREFETCH:
+            return
+        _PREFETCH[song_id] = (future, time.monotonic())
+
+    def open_stream() -> None:
+        try:
+            future.set_result(
+                fetch_upstream(subsonic.stream_url(song_id), None, "audio/mpeg"))
+        except Exception as err:  # noqa: BLE001 - reported to whoever takes it
+            future.set_exception(err)
+
+    threading.Thread(target=open_stream, name="stream-prefetch", daemon=True).start()
+    # Closes it if the Echo never comes for it.
+    timer = threading.Timer(PREFETCH_SECONDS + 1, _drop_stale_prefetches)
+    timer.daemon = True
+    timer.start()
+
+
+def take_prefetch(song_id: str) -> Upstream | None:
+    """The stream opened ahead for this song, if there is a usable one."""
+    with _PREFETCH_LOCK:
+        entry = _PREFETCH.pop(song_id, None)
+    if entry is None:
+        return None
+    future, started = entry
+    if time.monotonic() - started > PREFETCH_SECONDS:
+        _close_prefetch(future)
+        return None
+    try:
+        return future.result(timeout=20)
+    except Exception:  # noqa: BLE001 - the caller opens its own instead
+        return None
+
+
+def _prefetch_first(first: dict) -> None:
+    """Prefetch the first item of a queue when it is a Subsonic track."""
+    uri = str((first.get("stream") or {}).get("uri") or "")
+    prefix = f"{PUBLIC_BASE}/stream/"
+    if uri.startswith(prefix):
+        prefetch_stream(uri[len(prefix):].split("/", 1)[0])
+
+
 def handle_initiate(payload: dict) -> dict:
     content_id = payload.get("contentId") or "rnd:all"
     queue_id = str(uuid.uuid4())
@@ -1628,6 +1767,11 @@ def handle_initiate(payload: dict) -> dict:
     if first is None:
         return error("Alexa.Media", "CONTENT_NOT_FOUND", f"nothing playable for {content_id}")
 
+    # The queue starts on its first item. This is also the moment Alexa's own
+    # queueId is minted, so it is the earliest the owning player can be told
+    # which queueId its published contentId now answers to.
+    _notify_position(content_id, 0, queue_id)
+
     # A seek arrives as a fresh Initiate, because Music Assistant implements
     # seek by re-issuing play_media on the current item. Without this the queue
     # is republished and Alexa starts it from zero, so dragging the scrubber
@@ -1637,6 +1781,11 @@ def handle_initiate(payload: dict) -> dict:
     if (offset := start_offset(content_id)) and first.get("stream"):
         first["stream"]["offsetInMilliseconds"] = offset
         logger.info("starting %s at %dms", content_id, offset)
+    if not offset:
+        # A start part way in is fetched with a Range, which a prefetch from
+        # byte zero cannot answer.
+        with contextlib.suppress(Exception):
+            _prefetch_first(first)
 
     # Build the continuation pool now rather than at the track transition.
     # A station is a dozen discography walks and takes ~3s cold, and without
@@ -1644,7 +1793,7 @@ def handle_initiate(payload: dict) -> dict:
     # is the one moment with no slack at all. A directly requested rad: queue
     # already warms during GetPlayableContent; this gives a queue that will
     # continue into one the same treatment.
-    _WARM_POOL.submit(warm_continuation, content_id)
+    _warm_pool().submit(warm_continuation, content_id)
 
     return envelope(
         "Alexa.Media.Playback",
@@ -1687,8 +1836,58 @@ def _locate(payload: dict, key: str = "currentItemReference") -> tuple[str, int,
     return content, index, queue_id
 
 
+# A single observer the provider registers, so the one truth Alexa tells us --
+# which play-order index of which published queue is playing right now -- reaches
+# the player that owns that queue. This is the authoritative position: it is the
+# id Alexa echoes back from what we handed it, not a title we tried to recognise.
+# core does not know about players, so this stays a bare callback rather than an
+# import: the provider hands one in at startup and takes it back at shutdown.
+_POSITION_OBSERVER: Callable[[str, int, str], None] | None = None
+
+
+def set_position_observer(observer: Callable[[str, int, str], None] | None) -> None:
+    """Register (or clear with None) the provider's play-position callback."""
+    global _POSITION_OBSERVER
+    _POSITION_OBSERVER = observer
+
+
+def clear_position_observer(observer: Callable[[str, int, str], None] | None) -> None:
+    """Clear the observer, but only if it is still the given one.
+
+    A reload can construct and register the new provider's observer before the
+    old provider's unload runs. An unconditional clear there would null the new
+    registration and leave the new provider deaf to the directive channel for
+    its whole life. Compare first, so a stale unload cannot unregister a live
+    successor.
+    """
+    global _POSITION_OBSERVER
+    if _POSITION_OBSERVER is observer:
+        _POSITION_OBSERVER = None
+
+
+def _notify_position(content_id: str, index: int, queue_id: str) -> None:
+    """Tell the observer which index of which queue is playing, if it can be.
+
+    Called from directive handlers on the web thread pool. It must never raise
+    into the hot path: a track transition Alexa is waiting on has a sub-second
+    budget, and a bookkeeping callback that threw would turn a queue-follow miss
+    into a playback stall. An observer that is slow or broken loses a position
+    update, nothing more.
+    """
+    observer = _POSITION_OBSERVER
+    if observer is None or not content_id:
+        return
+    try:
+        observer(content_id, index, queue_id)
+    except Exception:  # noqa: BLE001 - a follow-along update must never stall a directive
+        logger.debug("position observer raised, ignoring", exc_info=True)
+
+
 def handle_get_next_item(payload: dict) -> dict:
     content_id, index, queue_id = _locate(payload)
+    # `index` is the item playing right now: Alexa prefetches the next track
+    # while the current one plays, so the reference it sends names the current.
+    _notify_position(content_id, index, queue_id)
     state = queuestate.get(queue_id)
 
     nxt_index = index + 1
@@ -1728,6 +1927,7 @@ def handle_get_previous_item(payload: dict) -> dict:
     prev = item_at(content_id, prev_index, queue_id)
     if prev is None:
         return error("Alexa.Media", "ITEM_NOT_FOUND", "start of queue")
+    _notify_position(content_id, prev_index, queue_id)
     return envelope("Alexa.Audio.PlayQueue", "GetPreviousItem.Response", {"item": prev})
 
 
@@ -1742,9 +1942,13 @@ def handle_get_item(payload: dict) -> dict:
 
 
 def handle_set_shuffle(payload: dict) -> dict:
-    _content, _index, queue_id = _locate(payload)
+    content_id, index, queue_id = _locate(payload)
     queuestate.update(queue_id, shuffle=bool(payload.get("enable")))
     logger.info("shuffle=%s on queue %s", payload.get("enable"), queue_id[:8])
+    # After the state write, so the observer re-derives the order it now plays.
+    # Toggling shuffle re-permutes the queue, so the same index names a different
+    # track and the owning player has to re-map it.
+    _notify_position(content_id, index, queue_id)
     return generic_response()
 
 
@@ -1805,6 +2009,7 @@ def handle_jump_to_item(payload: dict) -> dict:
     item = item_at(content_id, target, queue_id)
     if item is None:
         return error("Alexa.Media", "INVALID_ITEM", "The requested item is no longer valid.")
+    _notify_position(content_id, target, queue_id)
     return envelope("Alexa.Audio.PlayQueue", "JumpToItem.Response", {"item": item})
 
 
@@ -2067,6 +2272,8 @@ def serve_stream(song_id: str, expires: int, sig: str,
                  range_header: str | None = None) -> Json | Upstream:
     if not verify("stream", song_id, expires, sig):
         return Json(403, {"error": "bad or expired signature"})
+    if not range_header and (ready := take_prefetch(song_id)) is not None:
+        return ready
     return fetch_upstream(subsonic.stream_url(song_id), range_header, "audio/mpeg")
 
 
@@ -2204,7 +2411,12 @@ input,button{{width:100%;padding:.7rem;font-size:1rem;margin-top:.6rem;box-sizin
   <input type=hidden name=redirect_uri value="{redirect_uri}">
   <input type=hidden name=state value="{state}">
   <input type=hidden name=client_id value="{client_id}">
-  <input type=password name=passphrase placeholder="Linking passphrase" autofocus required>
+  <!-- type=text, not password: this code is read off the owner's own settings
+       screen and transcribed into a phone, so hiding it hides their typos and
+       leaves them fumbling a value they cannot see. The mobile-input attributes
+       stop the keyboard capitalising or "correcting" a 12-char hex string. -->
+  <input type=text name=passphrase placeholder="Linking passphrase" autofocus required
+         autocapitalize=off autocorrect=off autocomplete=off spellcheck=false>
   <button type=submit>Link account</button>
 </form>"""
 
@@ -2231,7 +2443,16 @@ def oauth_authorize_page(args: Mapping[str, str]) -> Json | Page:
 def oauth_authorize_submit(form: Mapping[str, str]) -> Json | Page | Redirect:
     redirect_uri = form.get("redirect_uri", "")
     state = form.get("state", "")
-    passphrase = form.get("passphrase", "")
+    # Normalised because this is typed on a phone, into the Alexa app's webview,
+    # against a passphrase that is always lowercase hex (token_hex). A mobile
+    # keyboard that capitalises the field or injects whitespace, at either end or
+    # in the middle (a stray space, a non-breaking space), turns a correctly-read
+    # passphrase into a rejection, so a person who is entering it right still
+    # cannot link. Dropping every whitespace character and lowercasing removes
+    # that class of failure without weakening what the secret defends against:
+    # the passphrase alphabet contains no whitespace, so nothing legitimate is
+    # lost.
+    passphrase = re.sub(r"\s+", "", form.get("passphrase", "")).lower()
 
     if not oauth.redirect_allowed(redirect_uri):
         return Json(400, {"error": "invalid_redirect_uri"})
@@ -2241,6 +2462,10 @@ def oauth_authorize_submit(form: Mapping[str, str]) -> Json | Page | Redirect:
 
     code = oauth.mint("code", oauth.CODE_TTL, sub="owner")
     sep = "&" if "?" in redirect_uri else "?"
+    # Record the moment linking completed. OAuth tokens here are stateless, so
+    # nothing else would ever show that the account is linked; the settings page
+    # reads this to drop its "not linked yet" banner (see setup_steps.account_linked).
+    setup_state.update(account_linked_at=time.time())
     logger.info("account linked, redirecting to %s", redirect_uri)
     return Redirect(f"{redirect_uri}{sep}code={code}&state={urllib.parse.quote(state)}")
 
@@ -2272,6 +2497,11 @@ def oauth_token_exchange(form: Mapping[str, str],
     else:
         return Json(400, {"error": "unsupported_grant_type"})
 
+    # Keep the link marker fresh, and heal a link that predates this marker (or
+    # was made before the banner existed): a refresh proves the account is still
+    # linked. Guarded so a token refresh does not write the state file each time.
+    if time.time() - float(setup_state.load().get("account_linked_at") or 0) > 3600:
+        setup_state.update(account_linked_at=time.time())
     logger.info("issued tokens via %s", grant)
     return Json(200, oauth.issue_tokens())
 
@@ -2339,16 +2569,6 @@ def terms() -> Page:
 # --------------------------------------------------------------------------
 
 
-def advertise(port: int) -> None:
-    """Announce the service on the local network, if MDNS is configured.
-
-    Takes the port rather than reading it, because the two adapters do not
-    listen on the same one: standalone owns its port outright, while inside
-    Music Assistant this is a second listener alongside MA's own.
-    """
-    mdns.advertise(port)
-
-
 def warm_up() -> None:
     """Start filling the artist cache, if that is wanted here.
 
@@ -2363,4 +2583,4 @@ def warm_up() -> None:
     if not subsonic.configured():
         logger.debug("no music server configured yet, not warming the cache")
         return
-    _WARM_POOL.submit(prewarm_artists)
+    _warm_pool().submit(prewarm_artists)

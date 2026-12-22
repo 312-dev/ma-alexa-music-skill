@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import catalog_sync
+from . import oauth
 from . import setup_smapi as smapi
 from . import setup_state as store
 from . import setup_steps
@@ -353,7 +354,14 @@ def create_skill(*, alias: str, public_base: str, vendor: str = "") -> Outcome:
             smapi_rest.associate_catalog(created, catalog_id)
         except Exception:
             pass
-    return Outcome(True, f"Created {created}")
+    # A skill without account linking resolves and announces content but never
+    # plays it, so the linking client belongs to creating a working skill
+    # rather than a step to remember later.
+    link = configure_account_linking(created, public_base)
+    if not link.ok:
+        return Outcome(True, f"Created {created}, but account linking was not "
+                             f"configured: {link.detail}")
+    return Outcome(True, f"Created {created} with account linking.")
 
 
 def forget_skill() -> Outcome:
@@ -469,9 +477,13 @@ def run_upload(*, progress: Callable[[str, float | None], None] | None = None,
     function that returns when it is done.
 
     `cycle_after` exists because an upload unbinds the provider slot without
-    reporting it. A person is told to cycle enablement afterwards; anything
-    running unattended has to do it itself, or it silently breaks voice
-    playback while every diagnostic stays green.
+    reporting it. Anything running unattended has to rebind it or it silently
+    breaks voice playback while every diagnostic stays green. It rebinds through
+    refresh_binding (the manifest re-put that re-provisions the slot), not
+    cycle_enablement: the enablement delete that cycle_enablement also does is
+    what drops the account link, and an unattended task must not force a manual
+    re-link. The manifest re-put is the part that actually rebinds, so dropping
+    the delete costs nothing here.
     """
     def tell(text: str, fraction: float | None = None) -> None:
         if should_stop is not None and should_stop():
@@ -549,9 +561,9 @@ def run_upload(*, progress: Callable[[str, float | None], None] | None = None,
         store.update(catalog_hashes=saved, uploads=uploads)
 
         if cycle_after and uploaded_any:
-            tell("cycling enablement", 1.0)
-            outcome = cycle_enablement(skill_id())
-            rows.append({"kind": "enablement", "ok": outcome.ok,
+            tell("re-provisioning the binding", 1.0)
+            outcome = refresh_binding(skill_id())
+            rows.append({"kind": "binding", "ok": outcome.ok,
                          "detail": outcome.detail})
 
     except UploadStopped:
@@ -571,6 +583,117 @@ def run_upload(*, progress: Callable[[str, float | None], None] | None = None,
                        "catalogs uploaded", rows)
 
 
+def configure_account_linking(skill: str, public_base: str) -> Outcome:
+    """Point Amazon at this provider's own OAuth endpoints, so playback can start.
+
+    A music skill resolves and announces content with no linked account and
+    then never sends Playback.Initiate: that directive carries a linked-account
+    token the skill has no way to be handed until a linking client exists. The
+    whole config is derived here because the provider is the authorization
+    server. Its public base already serves ``/oauth/authorize`` and
+    ``/oauth/token``, and the credentials are the pair ``oauth`` checks.
+
+    Reads those credentials from the environment, which means the Music
+    Assistant process. Run from a standalone shell instead, ``oauth`` sees its
+    empty defaults and this refuses, rather than registering a client that
+    rejects every token exchange with invalid_client once a user tries to link.
+    """
+    if not skill:
+        return Outcome(False, "No skill id yet.")
+    if not public_base.startswith("https://"):
+        return Outcome(False, "The public base URL must be an https origin "
+                              "before linking can point at it.")
+    if not oauth.CLIENT_SECRET:
+        return Outcome(False, "OAUTH_CLIENT_SECRET is empty in this process, so "
+                              "linking would register a client that cannot "
+                              "authenticate. Run this from Music Assistant, "
+                              "where the secret is in the environment.")
+    base = public_base.rstrip("/")
+    config = {
+        "type": "AUTH_CODE",
+        "authorizationUrl": f"{base}/oauth/authorize",
+        "accessTokenUrl": f"{base}/oauth/token",
+        "clientId": oauth.CLIENT_ID,
+        "clientSecret": oauth.CLIENT_SECRET,
+        # The token endpoint reads either scheme; Basic is the one Amazon sends
+        # by default and recommends.
+        "accessTokenScheme": "HTTP_BASIC",
+        # Amazon rejects an empty scope list; the skill never reads the value.
+        "scopes": ["music"],
+        "domains": [],
+        "defaultTokenExpirationInSeconds": oauth.ACCESS_TTL,
+        # False keeps a user from enabling the skill without linking, which is
+        # the state that resolves and announces but stays silent.
+        "skipOnEnablement": False,
+    }
+    try:
+        smapi_rest.set_account_linking(skill, config)
+    except Exception as exc:
+        return Outcome(False, error_text(exc))
+    return Outcome(True, "Account linking configured.")
+
+
+def _ensure_account_linking(skill: str, manifest: dict | None) -> str:
+    """Configure linking when a skill has none, deriving the base from `manifest`.
+
+    Returns a sentence for the caller to append, empty when there was nothing
+    to do or nothing it could do. Enablement is the honest place for it: a skill
+    is usable only once it is both enabled and linked, and cycling enablement on
+    an unlinked skill is exactly the silent-playback case this path chases.
+    """
+    if manifest is None:
+        return ""
+    try:
+        if smapi_rest.account_linking_status(skill):
+            return ""
+    except Exception:
+        return ""
+    uri = (manifest.get("manifest", {}).get("apis", {})
+           .get("music", {}).get("endpoint", {}).get("uri", ""))
+    if not uri.endswith("/music"):
+        return ""
+    outcome = configure_account_linking(skill, uri[: -len("/music")])
+    if outcome.ok:
+        return " Account linking configured."
+    logger.warning("account linking not configured: %s", outcome.detail)
+    return f" Account linking still needs setup: {outcome.detail}"
+
+
+def refresh_binding(skill: str) -> Outcome:
+    """Re-provision the provider slot without touching enablement or the link.
+
+    The link-preserving half of cycle_enablement. cycle_enablement deletes and
+    re-sets the enablement, and the DELETE is what drops the account link: Alexa
+    only offers link restoration by hand in the app, so a timer that deletes
+    enablement leaves the skill unlinked until a person re-links it. That is why
+    the keep-alive was switched off on 2026-08-10.
+
+    But the enablement cycle was never the part that re-provisions the music
+    provider: cycle_enablement's own account is that "re-putting the manifest
+    forces the music-provider provisioning to run again," and that PUT lands on
+    the skill manifest, never on /enablement or /accountLinkingClient. So this
+    does the manifest re-put alone. It refreshes the provider-slot binding that
+    decays on Amazon's clock while leaving the link Amazon holds untouched by
+    construction, which is what lets it run on a timer.
+
+    enabled_at is stamped so the keep-alive's staleness clock resets; the local
+    enabled flag is not changed, because nothing here enabled or disabled the
+    skill on Amazon's side.
+    """
+    if not skill:
+        return Outcome(False, "No skill id yet.")
+    try:
+        manifest = smapi_rest.get_manifest(skill)
+        smapi_rest.update_manifest(skill, manifest)
+        if problem := manifest_verdict(skill, tries=10, delay=1.5):
+            return Outcome(False, f"Re-provisioning failed: {problem}")
+    except Exception as exc:
+        return Outcome(False, error_text(exc))
+    store.update(enabled_at=time.time())
+    return Outcome(True, "Re-provisioned; enablement and account link left as they were."
+                         f"{_ensure_account_linking(skill, manifest)}")
+
+
 def cycle_enablement(skill: str) -> Outcome:
     """Re-provision the skill, then delete and set the enablement.
 
@@ -585,8 +708,10 @@ def cycle_enablement(skill: str) -> Outcome:
     """
     if not skill:
         return Outcome(False, "No skill id yet.")
+    manifest = None
     try:
-        smapi_rest.update_manifest(skill, smapi_rest.get_manifest(skill))
+        manifest = smapi_rest.get_manifest(skill)
+        smapi_rest.update_manifest(skill, manifest)
         if problem := manifest_verdict(skill, tries=10, delay=1.5):
             return Outcome(False, f"Re-provisioning failed: {problem}")
         nudged = "Re-provisioned and enabled"
@@ -602,7 +727,8 @@ def cycle_enablement(skill: str) -> Outcome:
     except Exception as exc:
         return Outcome(False, error_text(exc))
     store.update(enabled=True, enabled_at=time.time())
-    return Outcome(True, f"{nudged} for development.")
+    return Outcome(True, f"{nudged} for development."
+                         f"{_ensure_account_linking(skill, manifest)}")
 
 
 def disable_skill(skill: str) -> Outcome:

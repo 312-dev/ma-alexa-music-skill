@@ -1,4 +1,4 @@
-"""Runtime patch making Music Assistant's OpenSubsonic playlist resolution fast.
+"""Runtime patches making Music Assistant's OpenSubsonic list paths fast.
 
 Upstream ``OpenSonicProvider.get_playlist_tracks`` fetches the full album
 (``getAlbum`` + ``getAlbumInfo2``) and lyrics (``getLyricsBySongId``) for every
@@ -32,8 +32,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from logging import Logger
 
-# the original method, kept so unload() can put it back
-_ORIGINAL: Any = None
+# original methods, keyed by attribute name, so restore() can put them back
+_ORIGINALS: dict[str, Any] = {}
 
 
 async def _fast_get_playlist_tracks(
@@ -68,6 +68,79 @@ async def _fast_get_playlist_tracks(
         len(result),
     )
     return result
+async def _fast_search(
+    self: Any, search_query: str, media_types: list[Any], limit: int = 20
+) -> Any:
+    """Search without fetching lyrics for every hit."""
+    from music_assistant_models.enums import MediaType
+    from music_assistant_models.media_items import SearchResults
+
+    from music_assistant.providers.opensubsonic.parsers import (
+        parse_album,
+        parse_artist,
+        parse_track,
+    )
+
+    artists = limit if MediaType.ARTIST in media_types else 0
+    albums = limit if MediaType.ALBUM in media_types else 0
+    songs = limit if MediaType.TRACK in media_types else 0
+    if not (artists or albums or songs):
+        return SearchResults()
+    answer = await self.conn.search3(
+        query=search_query,
+        artist_count=artists,
+        artist_offset=0,
+        album_count=albums,
+        album_offset=0,
+        song_count=songs,
+        song_offset=0,
+    )
+    ar = [parse_artist(self.instance_id, e) for e in answer.artist] if answer.artist else []
+    al = (
+        [parse_album(self.logger, self.instance_id, e) for e in answer.album]
+        if answer.album
+        else []
+    )
+    tr = []
+    if answer.song:
+        for entry in answer.song:
+            self._set_loudness(entry)
+            tr.append(parse_track(self.logger, self.instance_id, entry))
+    return SearchResults(artists=ar, albums=al, tracks=tr)
+
+
+async def _fast_get_artist_toptracks(self: Any, prov_artist_id: str) -> list[Any]:
+    """Get an artist's top tracks without fetching lyrics for each one."""
+    from libopensonic.errors import DataNotFoundError
+    from music_assistant_models.errors import MediaNotFoundError
+
+    from music_assistant.providers.opensubsonic.parsers import (
+        NAVI_VARIOUS_PREFIX,
+        UNKNOWN_ARTIST_ID,
+        parse_track,
+    )
+
+    if prov_artist_id == UNKNOWN_ARTIST_ID or prov_artist_id.startswith(NAVI_VARIOUS_PREFIX):
+        return []
+    try:
+        sonic_artist = await self.conn.get_artist(prov_artist_id)
+    except DataNotFoundError as e:
+        raise MediaNotFoundError(f"Artist {prov_artist_id} not found") from e
+    songs = await self.conn.get_top_songs(sonic_artist.name)
+    tracks = []
+    for entry in songs:
+        self._set_loudness(entry)
+        tracks.append(parse_track(self.logger, self.instance_id, entry))
+    return tracks
+
+
+# (attribute, replacement, what changed) -- each is installed independently, so a
+# partial upstream fix retires only the parts it actually covers
+_PATCHES: tuple[tuple[str, Any, str], ...] = (
+    ("get_playlist_tracks", _fast_get_playlist_tracks, "single getPlaylist per enqueue"),
+    ("search", _fast_search, "no per-hit lyrics fetch"),
+    ("get_artist_toptracks", _fast_get_artist_toptracks, "no per-track lyrics fetch"),
+)
 
 
 def _unwrapped(func: Any) -> Any:
@@ -81,56 +154,75 @@ def _provider_cls() -> Any:
     return OpenSonicProvider
 
 
-def already_fixed() -> bool:
-    """True if the installed MA no longer fetches lyrics per track in get_playlist_tracks."""
+def already_fixed(name: str = "get_playlist_tracks") -> bool:
+    """
+    True if the installed MA no longer fetches lyrics per track in the given method.
+
+    :param name: Attribute on OpenSonicProvider to inspect.
+    """
     try:
-        src = inspect.getsource(_unwrapped(_provider_cls().get_playlist_tracks))
+        src = inspect.getsource(_unwrapped(getattr(_provider_cls(), name)))
     except Exception:
         # no source -> assume not fixed; our equivalent patch is safe to apply anyway
         return False
     return "get_track_lyrics" not in src
 
 
-def is_applied() -> bool:
-    """True if our fast replacement is currently installed."""
+def is_applied(name: str = "get_playlist_tracks") -> bool:
+    """
+    True if our fast replacement for the given method is currently installed.
+
+    :param name: Attribute on OpenSonicProvider to check.
+    """
     try:
-        return _provider_cls().get_playlist_tracks is _fast_get_playlist_tracks
+        replacement = dict((n, r) for n, r, _ in _PATCHES)[name]
+        return getattr(_provider_cls(), name) is replacement
     except Exception:
         return False
 
 
 def apply(logger: Logger) -> bool:
-    """Install the fast get_playlist_tracks on OpenSonicProvider.
-
-    :param logger: Logger for a single line recording what happened.
-    :returns: True if the patch was installed, False if it was skipped.
     """
-    global _ORIGINAL
+    Install the fast replacements on OpenSonicProvider, skipping any MA already fixed.
+
+    :param logger: Logger for one line per patch recording what happened.
+    :returns: True if at least one patch was installed.
+    """
     try:
         cls = _provider_cls()
     except Exception:
-        logger.debug("subsonic playlist patch: opensubsonic not present, nothing to do")
+        logger.debug("subsonic patch: opensubsonic not present, nothing to do")
         return False
-    if cls.get_playlist_tracks is _fast_get_playlist_tracks:
-        return False  # already installed by us
-    if already_fixed():
-        logger.info("subsonic playlist patch: MA already resolves playlists lazily, skipping")
-        return False
-    _ORIGINAL = cls.get_playlist_tracks
-    cls.get_playlist_tracks = _fast_get_playlist_tracks
-    logger.info("subsonic playlist patch: applied (single getPlaylist per enqueue)")
-    return True
+
+    installed = 0
+    for name, replacement, description in _PATCHES:
+        if getattr(cls, name, None) is replacement:
+            continue  # already installed by us
+        if already_fixed(name):
+            logger.info("subsonic patch: MA already fixed %s, skipping", name)
+            continue
+        _ORIGINALS[name] = getattr(cls, name)
+        setattr(cls, name, replacement)
+        logger.info("subsonic patch: applied %s (%s)", name, description)
+        installed += 1
+    return installed > 0
 
 
 def restore(logger: Logger) -> None:
-    """Put the original get_playlist_tracks back if we replaced it."""
-    global _ORIGINAL
-    if _ORIGINAL is None:
+    """
+    Put back any original methods we replaced.
+
+    :param logger: Logger for a line per restored method.
+    """
+    if not _ORIGINALS:
         return
     try:
-        _provider_cls().get_playlist_tracks = _ORIGINAL
-        logger.info("subsonic playlist patch: restored original get_playlist_tracks")
+        cls = _provider_cls()
     except Exception:
-        logger.debug("subsonic playlist patch: could not restore, provider gone")
-    finally:
-        _ORIGINAL = None
+        logger.debug("subsonic patch: could not restore, provider gone")
+        _ORIGINALS.clear()
+        return
+    for name, original in _ORIGINALS.items():
+        setattr(cls, name, original)
+        logger.info("subsonic patch: restored original %s", name)
+    _ORIGINALS.clear()

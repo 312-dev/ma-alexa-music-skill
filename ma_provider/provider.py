@@ -48,16 +48,15 @@ from music_assistant_models.enums import (
     ProviderFeature,
     ProviderType,
 )
-from music_assistant_models.constants import SECURE_STRING_SUBSTITUTE
-from music_assistant_models.errors import LoginFailed
-from music_assistant_models.player import DeviceInfo, PlayerMedia
+from music_assistant_models.errors import ActionUnavailable, LoginFailed
+from music_assistant_models.player import DeviceInfo, PlayerMedia, PlayerSource
 
 from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
 
-from . import alexapy_compat, core
-from . import push, push_auth, push_events, push_router, push_signin, settings
-from . import setup_ops, subsonic_patch
+from . import alexapy_compat, core, mdns
+from . import push, push_auth, push_events, push_router, settings
+from . import setup_ops, setup_steps, subsonic_patch
 from .bridge import BridgeClient, BridgeError, LocalBridge
 from .stream_ref import encode_ref, is_live
 from .stream_route import MediaStreamRoute
@@ -86,7 +85,7 @@ from .settings import (  # noqa: E402
     CONF_PUBLIC_BASE, CONF_SERVE_ENDPOINT,
     CONF_SIGNING_KEY, CONF_SUBSONIC_PASSWORD, CONF_SUBSONIC_URL,
     CONF_SUBSONIC_USER, CONF_USERNAME, GENERATED, _settings_entries,
-    ACTION_PUSH_SIGN_IN, CONF_PUSH_ENABLED,
+    CONF_PUSH_ENABLED,
 )
 
 # Music providers whose item_id is a Subsonic song id. The bridge streams from
@@ -122,6 +121,25 @@ PLAYER_FEATURES: set[PlayerFeature] = {
     PlayerFeature.ENQUEUE,
 }
 
+# The source a player reports while Alexa runs its own playback -- a voice
+# command, not a queue this provider handed over. MA's next/previous/pause
+# handlers look up the *active source* in the player's source_list and gate on
+# its capability flags, not on PLAYER_FEATURES, so without this entry a skip on
+# external playback is refused ("unavailable for this source") before
+# next_track() is ever reached. Passive because Alexa is already the one playing
+# it; there is nothing for MA to select. Play/pause and next/previous ride the
+# same alexapy transport that works on whatever the device is playing, so they
+# are live; seek is not, because this provider seeks only by republishing a
+# queue item, which external playback has none of.
+ALEXA_EXTERNAL_SOURCE = PlayerSource(
+    id="alexa",
+    name="Alexa",
+    passive=True,
+    can_play_pause=True,
+    can_seek=False,
+    can_next_previous=True,
+)
+
 # Alexa reports position on a device that may be asleep. Ten seconds is often
 # enough to notice a track change without turning the Amazon API into a
 # heartbeat.
@@ -140,32 +158,55 @@ POLL_INTERVAL = 10
 PUSH_POLL_INTERVAL_SUPERVISED = 60
 PUSH_POLL_INTERVAL_UNSUPERVISED = 30
 
-# How long alexapy waits before sending a volume command, so that several
+# How long a volume request waits for others before it is sent, so that several
 # arriving together become one request to Amazon.
 #
-# **Left at alexapy's default of 1.5 seconds, deliberately, after trying 0.3
-# and being rate limited within minutes.**
+# Changing the volume of a speaker *group* makes Music Assistant call
+# volume_set once per member. The calls arrive within a millisecond of each
+# other, and Whole Apartment is four speakers, so gathering them is the
+# difference between one request and four, every time. That is all this window
+# is for, and it is sized to it.
 #
-# The delay is most of the latency of a volume change: measured 2026-08-03 the
-# call took 1.68s, of which 1.5s was this sleep and 0.18s was Amazon, and the
-# push event describing the change arrived 0.16s after that. Lowering it took
-# the call to 0.48s, which felt exactly as much better as it sounds.
+# Measured 2026-12-12 on that group while it was playing: seven changes, each
+# sent as one ParallelNode behavior with no further delay, reached all four
+# members every time, and the push event for each member arrived 0.4 to 1.1s
+# after the request left.
 #
-# Then Amazon started answering with TooManyRequests and backing off 1.1s, then
-# 2s, then 4s, and a volume_set that had been 0.48s took 7.99s. Everything else
-# went with it, because the state poll uses the same API.
+# It is not what protects the rate limit. A slider drag is a stream of
+# requests however short this is; VOLUME_MIN_GAP paces those.
+VOLUME_GATHER_SECONDS = 0.05
+
+# How long to wait before sending a refused command again, and for how long to
+# keep trying. Amazon refuses a command with TooManyRequests when the account
+# has been busy. alexapy's own retry doubles its wait without limit, and
+# measured 2026-12-12 a volume change spent 15.7s in it holding a value the
+# slider had already left. Retrying every second is no better: a refused
+# attempt seems to count against the next one, and the same evening a change
+# retried each second was refused for 15s. Of seven plays refused that day,
+# four were taken on a retry one second later and the other three within two
+# more attempts, so the waits grow to three seconds and stay there. Each retry
+# sends whatever is wanted at that moment. Past the limit the command is
+# dropped and said to be.
+COMMAND_RETRY_DELAYS = (1.0, 2.0, 3.0)
+COMMAND_RETRY_LIMIT = 30.0
+
+
+def retry_delay(attempt: int) -> float:
+    """The wait before retry number `attempt`, counted from zero."""
+    return COMMAND_RETRY_DELAYS[min(attempt, len(COMMAND_RETRY_DELAYS) - 1)]
+
+# The least time between one volume request to Amazon finishing and the next
+# starting. A change after a quiet spell goes at once. One that arrives sooner
+# than this waits, and if several arrive while it waits only the newest value
+# for each speaker is sent.
 #
-# The reason is what this window is actually for, which is not what it looks
-# like. It is not debouncing a slider drag. Changing the volume of a speaker
-# *group* makes Music Assistant call volume_set once per member, and during the
-# sleep alexapy collects those into `_sequence_queue` and sends them as ONE
-# behavior. Whole Apartment is four speakers, so the window is the difference
-# between one request and four, every time. Shortening it multiplies every
-# group volume change by its member count.
-#
-# So the 1.5s is the price of a group volume change being one request. Push
-# cannot help here either way: this delay happens before anything is sent.
-VOLUME_QUEUE_DELAY = 1.5
+# Amazon's limit is account-wide and shared with transport commands and the
+# state poll. Measured 2026-12-12: a second volume request 1.3s after the
+# first was refused every time it was tried, and kept being refused for 15s;
+# requests 3.2s apart were accepted four times running before one was refused.
+# With nothing pacing requests at all, a slider drag drew TooManyRequests
+# within minutes (2026-08-03).
+VOLUME_MIN_GAP = 3.0
 
 # How long an account-wide volume reading is reused. Only has to span one
 # burst of confirms, which all fire together after a group volume change.
@@ -189,6 +230,17 @@ VOLUME_TOLERANCE = 2
 # limits. Wide enough to separate a large group, short enough that a correction
 # still feels immediate.
 VOLUME_RETRY_SPREAD = 2.0
+
+# How recently a transport command (play/pause/stop/next) has to have fired for
+# a volume correction to step aside and let it through. The two share one
+# account-wide rate budget, and a volume resend is never urgent while a
+# transport command is: a room a few percent off for a moment is nothing, a
+# pause button that lags ten seconds is the most broken-feeling thing the skill
+# does. Measured 2026-08-23: a group volume-down ramp drew a run of
+# TooManyRequests that any concurrent pause would have queued behind. So when a
+# transport command has just fired, a pending volume resend waits once for this
+# window rather than racing it into the throttle.
+VOLUME_TRANSPORT_GRACE = 3.0
 
 # How close to the end of a track a resume position has to be before it is
 # treated as "this already finished" rather than as somewhere to resume from.
@@ -236,11 +288,19 @@ POLL_FAILURES_BEFORE_UNAVAILABLE = 3
 # volume that has not arrived is one Amazon is not going to apply.
 VOLUME_SETTLE_SECONDS = 30.0
 
-# How long to wait before checking a volume change landed. Long enough for
-# Amazon to have acted on a command it was going to act on, short enough that a
-# resend still feels like part of the same gesture rather than a correction
-# arriving later.
-VOLUME_CONFIRM_SECONDS = 2.0
+# How long to wait before checking a volume change landed. It has to clear
+# Amazon's readback lag, not just its action lag: measured 2026-08-23 during a
+# group volume-down, the account-wide volume endpoint still reported the old
+# value about two seconds after the command had gone out, so a 2.0s confirm
+# read stale on a change that had actually taken and resent it needlessly.
+# Every such phantom resend is uncoalesced, and across a group they are a burst
+# that draws TooManyRequests. Four seconds is past where the readback catches
+# up, so a change that took confirms silently on the first check and sends
+# nothing. The cost falls only on a genuinely dropped volume, which now waits
+# this long for its first correction -- acceptable, because a speaker briefly
+# at the wrong level is far less confusing than a slider that jitters while the
+# room's other controls go sluggish.
+VOLUME_CONFIRM_SECONDS = 4.0
 
 # How long to give Alexa to act on a play command before sending it again.
 # Measured 2026-08-03: when Amazon does act, the search arrives 1.8 to 2.0
@@ -253,6 +313,22 @@ PLAY_CONFIRM_SECONDS = 4.0
 # to have actually done the thing, short enough that a resume does not sit at
 # the wrong position while the regular poll cycle comes round.
 RESYNC_SECONDS = 1.5
+
+# How long a directive-learned position survives with no confirmation at all.
+# Both the directive channel (every boundary) and the poll (every cycle its title
+# still agrees) refresh it, so during ordinary playback it never lapses whatever
+# a track's length. This is purely the backstop for playback that died silently
+# with no stop, boundary or supersede to clear the marker: past it, an
+# unconfirmed marker yields to the poll rather than pinning a stale track.
+AUTHORITY_TTL_S = 900.0
+
+# How long after a directive placed the player its identity is trusted even
+# against a polled title that disagrees. The directive fires at a track boundary
+# and the poll lags it by up to a cycle, so for this window a reported title that
+# still names the previous track is the expected disagreement, not evidence the
+# marker is stale. Past it, a title the marker plainly does not name means a new
+# session this provider could not see, and the marker is dropped.
+AUTHORITY_SETTLE_S = 20.0
 
 # Where the cost of making a command stick is published. `extra_attributes`,
 # not `extra_data`: MA's docstring for the latter says outright "not exposed on
@@ -296,6 +372,21 @@ async def setup(
     return MaAlexaProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
 
+def _passphrase_for_display(config: Any, instance_id: str) -> str | None:
+    """The account-link passphrase, decrypted, or None if it is not yet minted.
+
+    `get_raw_provider_config_value` returns the stored value verbatim, which for
+    this encrypted entry is the ciphertext once it has survived a reload.
+    Decrypt it so the settings field shows the passphrase a person types into
+    the Alexa app, not its 80-character encrypted form.
+    """
+    try:
+        raw = config.get_raw_provider_config_value(instance_id, CONF_LINK_SECRET)
+    except Exception:
+        return None
+    return config.decrypt_string(str(raw)) if raw else None
+
+
 async def get_config_entries(
     mass: MusicAssistant,
     instance_id: str | None = None,
@@ -313,23 +404,19 @@ async def get_config_entries(
     visible in the step it belongs to by the time the page comes back.
     """
     values = values or {}
-    if action == ACTION_PUSH_SIGN_IN:
-        # Not handed to the wizard runner like the others. That runs in a
-        # worker thread and takes no `mass`, and this needs both an event loop
-        # and MA's webserver to put Amazon's login pages in front of a person.
-        await _run_push_sign_in(mass, instance_id, values)
-    elif action == wizard.ACTION_UPLOAD:
+    if action == wizard.ACTION_UPLOAD:
         # The one action that is not answered here. A library crawl is minutes
         # of work, so it is handed to MA's task controller and the button
         # returns at once with somewhere to watch it.
         #
         # cycle_after=True so a manual upload re-binds the skill itself, the
         # same as the scheduled sync already does. An upload unbinds the
-        # provider slot without reporting it, so leaving enablement as a
+        # provider slot without reporting it, so leaving the rebind as a
         # separate button the operator had to remember was how a fresh upload
         # silently stopped answering while every diagnostic stayed green. The
-        # cycle only fires when a real delta was uploaded (uploaded_any), so an
-        # unchanged re-run does not needlessly flap the skill off and on.
+        # rebind is a link-preserving manifest re-put (refresh_binding) and only
+        # fires when a real delta was uploaded (uploaded_any), so an unchanged
+        # re-run does not re-provision for nothing.
         MaAlexaTasks(mass, logging.getLogger(__name__)).start_upload(
             cycle_after=True)
         wizard.remember(action, setup_ops.Outcome(
@@ -379,104 +466,22 @@ async def get_config_entries(
         if prov.instance_id != instance_id
     ]
 
-    return (
+    entries: list[ConfigEntry] = [
         *_settings_entries(catalog_provider_options),
         *await asyncio.to_thread(wizard.entries),
-    )
+    ]
 
+    # The account-link passphrase is generated deliberately short and readable
+    # (see `_link_passphrase`) because a person has to type it into the Alexa
+    # app to link. The other generated secrets stay hidden, but this one is
+    # useless hidden, so it is surfaced read-only once it has been minted.
+    if instance_id:
+        passphrase = _passphrase_for_display(mass.config, instance_id)
+        if passphrase:
+            entries.extend(settings.link_passphrase_entries(
+                passphrase, setup_steps.account_linked()))
 
-async def _run_push_sign_in(
-    mass: MusicAssistant,
-    instance_id: str | None,
-    values: dict[str, ConfigValueType],
-) -> None:
-    """Sign in to Amazon and keep the token live updates need.
-
-    Reads credentials from the form values rather than from saved config, so
-    this works during first setup, before anything has been stored, which is
-    exactly when an operator is most likely to press it.
-
-    On success the running provider is told, so live updates come up without a
-    restart. During first setup there is no running provider yet and the token
-    on disk is picked up the next time it loads, which is moments later.
-    """
-    logger = logging.getLogger(__name__)
-    storage = pathlib.Path(mass.storage_path)
-    email = str(values.get(CONF_USERNAME) or "")
-    if not email:
-        settings.set_push_status(
-            "Fill in the Amazon account email and password first, then "
-            "connect.")
-        return
-
-    # Reading a secret out of a config action is not one lookup, it is three
-    # cases, and two of them look like a value while being useless.
-    #
-    # Music Assistant never sends a stored SECURE_STRING back to the browser.
-    # The form receives the literal `this_value_is_encrypted`, and that is what
-    # an action gets handed back. It is not encrypted and not empty, so it
-    # survives every obvious guard, and it is 23 characters of plausible
-    # nonsense: it reached pyotp as a TOTP seed and reached Amazon as the
-    # account password. Its own providers guard on this constant by name, which
-    # is the giveaway that there is no cleverer way to detect it.
-    #
-    # So: use what is in the form only when it is a real value someone just
-    # typed, and otherwise go to the stored config, where ProviderConfig
-    # decrypts on the way out.
-    async def _credential(key: str) -> str:
-        typed = str(values.get(key) or "")
-        if typed and typed != SECURE_STRING_SUBSTITUTE:
-            try:
-                return mass.config.decrypt_string(typed)
-            except Exception:  # noqa: BLE001 - a bad value, not a crash
-                return typed
-        if instance_id is None:
-            return ""
-        try:
-            stored = await mass.config.get_provider_config(instance_id)
-            return str(stored.get_value(key) or "")
-        except Exception as err:  # noqa: BLE001
-            logger.debug("could not read stored %s: %s", key, type(err).__name__)
-            return ""
-
-    auth = push_auth.PushAuth(
-        store_path=str(storage / "ma_alexa" / "push-auth.json"),
-        url=str(values.get(CONF_AMAZON_URL) or "amazon.com"),
-        email=email,
-        logger=logger,
-    )
-    password = await _credential(CONF_PASSWORD)
-    otp_secret = await _credential(CONF_OTP_SECRET)
-    if not password:
-        # Better to refuse than to hand Amazon an empty password and let the
-        # failure surface three pages later as a mobile number that cannot be
-        # verified, which is what the placeholder did.
-        settings.set_push_status(
-            "Could not read the saved Amazon password. Re-enter it in the "
-            "fields above, save, then connect.")
-        return
-
-    state = await push_signin.sign_in(
-        mass, auth,
-        session_id=str(values.get("session_id") or ""),
-        url=str(values.get(CONF_AMAZON_URL) or "amazon.com"),
-        email=email,
-        password=password,
-        otp_secret=otp_secret,
-        cookie_path=alexapy_compat.cookie_path(str(storage), email),
-        logger=logger,
-    )
-    settings.set_push_status(state.detail)
-    if not state.ok or instance_id is None:
-        return
-
-    provider = mass.get_provider(instance_id)
-    if isinstance(provider, MaAlexaProvider):
-        with contextlib.suppress(Exception):
-            await provider.push_stream.stop()
-        provider.push_auth = auth
-        provider.push_stream.auth = auth
-        await provider.push_stream.start()
+    return tuple(entries)
 
 
 class AlexaDevice:
@@ -491,6 +496,26 @@ class AlexaDevice:
     _device_family: str = ""
     _cluster_members: list[str]
     _locale: str = "en-US"
+
+
+def volume_node(device: AlexaDevice, login: Any, level: int) -> dict[str, Any]:
+    """The behavior node that sets one device's volume.
+
+    The node alexapy's `set_volume` builds. Built here as well because alexapy
+    sends what it builds, one device at a time, and a group change needs its
+    members' nodes side by side in one behavior.
+    """
+    return {
+        "@type": "com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode",
+        "type": "Alexa.DeviceControls.Volume",
+        "operationPayload": {
+            "deviceType": device._device_type,
+            "deviceSerialNumber": device.device_serial_number,
+            "locale": device._locale or "en-US",
+            "customerId": login.customer_id,
+            "value": level,
+        },
+    }
 
 
 class MaAlexaPlayer(Player):
@@ -517,6 +542,9 @@ class MaAlexaPlayer(Player):
     # A volume asked for and not yet confirmed by Alexa. Class level for the
     # same reason again: `poll` reads these and a player built any other way
     # must not arrive one attribute short of pollable.
+    # Counts plays sent on this player, so a play still being retried can tell
+    # that a newer one has taken its place.
+    _play_generation = 0
     _volume_wanted: int | None = None
     _volume_asked_at = 0.0
     _volume_resent = False
@@ -554,6 +582,24 @@ class MaAlexaPlayer(Player):
     # and MA's names for the same track differ, so this is kept apart from
     # `_attr_current_media`.
     _polled_title = ""
+    # The authoritative position: the MA queue item Alexa's own directive channel
+    # says is playing right now, learned from the play-order index Alexa echoes
+    # back from what this provider published. While this is fresh the polled
+    # title is not consulted for identity at all -- it is the thing that used to
+    # bind the wrong track. None means no directive has placed this player, so
+    # the poll's (now careful) title match is the only signal there is.
+    # Class level for the same reason as the rest: a player built any other way
+    # must not arrive one attribute short of pollable.
+    _authoritative_qiid: str | None = None
+    # Two clocks, because they answer different questions. `_at` is the last time
+    # a directive placed the player, and it drives the settle window: for a short
+    # while after a boundary a polled title still naming the previous track is
+    # expected lag, not staleness. `_seen` is the last time the marker was
+    # confirmed still playing -- by a directive or by a poll whose title agrees --
+    # and it drives expiry, so a track of any length keeps its identity as long
+    # as the poll keeps corroborating it.
+    _authoritative_at = 0.0
+    _authoritative_seen = 0.0
 
     def __init__(
         self,
@@ -594,11 +640,6 @@ class MaAlexaPlayer(Player):
         self._attr_needs_poll = True
         self._attr_poll_interval = POLL_INTERVAL
         self._attr_group_members = list(member_ids or [])
-
-        # Alexa reports what is playing by title, not by any id we gave it, so
-        # this is how a polled title gets back to the MA queue item it came
-        # from. Best effort, and duplicated titles resolve to the first.
-        self._titles_to_items: dict[str, str] = {}
 
     def refresh(
         self,
@@ -771,6 +812,7 @@ class MaAlexaPlayer(Player):
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Publish MA's queue to the bridge, then tell Alexa to play it."""
+        self.provider_instance.note_transport()
         # A newer command supersedes every pending retry, not just the one of
         # its own kind. Measured 2026-08-03: a stop's confirm loop was still
         # running when the next play started, read the new playback as its own
@@ -801,7 +843,7 @@ class MaAlexaPlayer(Player):
             self.set_active_output_protocol("native")
         provider = self.provider_instance
         items = provider.queue_items(media)
-        tracks, self._titles_to_items = provider.publish_tracks(items)
+        tracks, ids_to_items = provider.publish_tracks(items)
 
         if not tracks:
             raise BridgeError(
@@ -836,6 +878,18 @@ class MaAlexaPlayer(Player):
         # this id back on every now-playing event for the session, and those
         # events name no device at all, so without this they cannot be placed.
         provider.router.note_publish(self.player_id, str(content_id or ""))
+        # The published-song-id -> MA-queue-item map for this contentId. A later
+        # directive names a play-order index; core resolves it to a song id and
+        # this maps that id back to the MA item, with no title matching. Recorded
+        # here because this is the only moment both are in hand together.
+        provider.note_published_items(str(content_id or ""), ids_to_items)
+        # Which published queue this player is on, for enqueue_next_media.
+        self._published_content_id = str(content_id or "")
+        # A fresh publish supersedes any directive position learned for the
+        # previous queue on this player: the old marker names an item in a queue
+        # that is no longer playing, and holding it would let a stale identity
+        # win over the poll until the first directive of the new queue arrives.
+        self._authoritative_qiid = None
 
         # The published queue is claimed by phrase, not by id. There is no
         # utterance that names an arbitrary track list, so the bridge maps one
@@ -845,7 +899,7 @@ class MaAlexaPlayer(Player):
         text = custom_command(alias, label, self.group_name or None)
         self.logger.debug("run_custom on %s: %s", self.speaker.device_serial_number, text)
         sent_at = time.monotonic()
-        await self._timed("run_custom", self.api.run_custom(text))
+        await self._timed("run_custom", self._send_play(text))
 
         self._attr_current_media = media
         self._played_at = time.monotonic()
@@ -856,6 +910,33 @@ class MaAlexaPlayer(Player):
         self.update_state()
 
         self._play_confirm = asyncio.create_task(self._confirm_play(text, sent_at))
+
+    async def _send_play(self, text: str) -> None:
+        """Say the handoff phrase, and again for as long as Amazon refuses it.
+
+        Stops early when a newer play has started on this player: the phrase
+        claims whatever was published most recently, so the newer play's own
+        send is the one that matters and this one would only spend a request.
+        """
+        self._play_generation += 1
+        generation = self._play_generation
+        started = time.monotonic()
+        refusals = 0
+        while not await alexapy_compat.single_attempt(self.api.run_custom(text)):
+            if generation != self._play_generation:
+                return
+            if time.monotonic() - started > COMMAND_RETRY_LIMIT:
+                self.logger.warning(
+                    "Amazon refused the play command on %s for %.0fs; giving up",
+                    self.name, COMMAND_RETRY_LIMIT)
+                return
+            await asyncio.sleep(retry_delay(refusals))
+            refusals += 1
+            if generation != self._play_generation:
+                return
+        if refusals:
+            self.logger.info("Amazon took the play command on %s after %d refusals",
+                             self.name, refusals)
 
     async def _confirm_play(self, text: str, sent_at: float) -> None:
         """Did Alexa act on the command. If not, say it once more.
@@ -880,7 +961,7 @@ class MaAlexaPlayer(Player):
             self.logger.info(
                 "%s: Alexa did not act on the play command within %.0fs; "
                 "sending it again", self.name, PLAY_CONFIRM_SECONDS)
-            await self._timed("run_custom (resend)", self.api.run_custom(text))
+            await self._timed("run_custom (resend)", self._send_play(text))
         except asyncio.CancelledError:
             raise
         except Exception as err:
@@ -945,15 +1026,41 @@ class MaAlexaPlayer(Player):
         return offset
 
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
-        """Deliberately nothing.
+        """Append a track Alexa was not handed at play_media, and nothing else.
 
-        Alexa was handed the whole list at play_media and advances it itself.
-        The feature is declared so MA does not fall back to re-issuing
-        play_media per track, which would restart the queue on every track
-        boundary.
+        Alexa was handed the whole list at play_media and advances it itself,
+        so a track already in that list needs no action here. A track added to
+        the queue afterwards (a DLNA control point names the next track only
+        once the current one is playing) is appended to the published queue, so
+        Alexa's next GetNextItem finds it without a re-Initiate.
         """
+        content_id = getattr(self, "_published_content_id", "")
+        provider = self.provider_instance
+        known = provider._published_items.get(content_id) or {}
+        if not content_id or media.queue_item_id in known.values():
+            return
+        item = self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
+        if item is None:
+            return
+        tracks, ids_to_items = provider.publish_tracks([item])
+        if not tracks:
+            return
+        from . import queue_api
+
+        token = content_id.split(":", 1)[-1]
+        prepared = [t if isinstance(t, dict) else str(t) for t in tracks]
+        record = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: queue_api.append_to_queue(token, prepared))
+        if record is None:
+            self.logger.warning("enqueue: published queue %s is gone", content_id)
+            return
+        known.update(ids_to_items)
+        provider._published_items[content_id] = known
+        self.logger.info("enqueue: appended %s to %s (%d tracks)",
+                         item.name, content_id, len(record["tracks"]))
 
     async def play(self) -> None:
+        self.provider_instance.note_transport()
         await self._timed("play", self.state_api.play())
         self._attr_playback_state = PlaybackState.PLAYING
         self.update_state()
@@ -963,6 +1070,7 @@ class MaAlexaPlayer(Player):
         self._confirm_transport("play", PLAYING_STATES, self.state_api.play)
 
     async def pause(self) -> None:
+        self.provider_instance.note_transport()
         await self._timed("pause", self.state_api.pause())
         self._attr_playback_state = PlaybackState.PAUSED
         self.update_state()
@@ -1032,6 +1140,7 @@ class MaAlexaPlayer(Player):
         self._transport_confirm = asyncio.create_task(resend())
 
     async def stop(self) -> None:
+        self.provider_instance.note_transport()
         if self.is_group:
             # A group endpoint does not forward a stop to its members; fan it
             # out to them directly. See `_stop_group`.
@@ -1288,6 +1397,7 @@ class MaAlexaPlayer(Player):
         return str(info.get("state") or "").upper() or None
 
     async def next_track(self) -> None:
+        self.provider_instance.note_transport()
         # Changes what is playing, so it supersedes a retry the same way a
         # transport command does. A stop still converging would otherwise stop
         # the track this just moved to -- one of the shapes behind "a track
@@ -1297,6 +1407,7 @@ class MaAlexaPlayer(Player):
         self._resync_soon()
 
     async def previous_track(self) -> None:
+        self.provider_instance.note_transport()
         self._supersede_confirms()
         await self._timed("previous", self.state_api.previous())
         self._resync_soon()
@@ -1318,19 +1429,17 @@ class MaAlexaPlayer(Player):
 
         The confirm runs as its own task so the command returns immediately.
         A control that waits two seconds before releasing the slider feels
-        broken in a different way.
+        broken in a different way. The send is handed to the provider for the
+        same reason, and so that the members of a group go out together; see
+        `MaAlexaProvider.send_volume`.
         """
         wanted = max(0, min(100, volume_level))
-        # alexapy takes 0..1 and multiplies by 100 on the way out.
         # The requested value, not just the timing. A group volume change fans
         # out to every member and only one of them was landing; without the
         # numbers there is no way to tell a command that was never sent from
         # one that asked for the value the speaker already had.
         self.logger.info("volume_set on %s -> %s (was %s)",
                          self.name, wanted, self._attr_volume_level)
-        await self._timed(
-            "volume_set",
-            self.state_api.set_volume(wanted / 100, queue_delay=VOLUME_QUEUE_DELAY))
         self._attr_volume_level = wanted
         self._volume_wanted = wanted
         self._volume_asked_at = time.time()
@@ -1339,6 +1448,20 @@ class MaAlexaPlayer(Player):
 
         if self._volume_confirm is not None:
             # A newer request supersedes an older one rather than racing it.
+            self._volume_confirm.cancel()
+            self._volume_confirm = None
+        self.provider_instance.send_volume(self, wanted)
+
+    def volume_sent(self, wanted: int) -> None:
+        """Start checking a volume, now that it has left for Amazon.
+
+        Called by the provider's sender rather than by `volume_set`, because
+        the check is timed from when Amazon was told, and a send that was
+        paced or throttled leaves later than it was asked for.
+        """
+        if self._volume_wanted != wanted:
+            return  # a newer request is already on its way
+        if self._volume_confirm is not None:
             self._volume_confirm.cancel()
         self._volume_confirm = asyncio.create_task(self._confirm_volume(wanted))
 
@@ -1436,6 +1559,21 @@ class MaAlexaPlayer(Player):
                 # never collide by chance.
                 await asyncio.sleep(
                     (hash(self.player_id) % 100) / 100.0 * VOLUME_RETRY_SPREAD)
+
+                # Yield to interactive transport. Play/pause/next and this
+                # resend draw on one shared rate budget, and the resend is the
+                # one that can wait: if the operator has just touched transport,
+                # hold the correction back a beat so its request goes through
+                # first rather than colliding into a throttle storm that makes
+                # the pause itself lag. Deferred once, not in a loop, so a
+                # steady stream of transport commands can never starve the
+                # correction outright; a newer volume request supersedes it as
+                # usual.
+                if self.provider_instance.transport_recently(
+                        VOLUME_TRANSPORT_GRACE):
+                    await asyncio.sleep(VOLUME_TRANSPORT_GRACE)
+                    if self._volume_wanted != wanted:
+                        return
                 await self.state_api.set_volume(wanted / 100, queue_delay=0)
         except asyncio.CancelledError:
             raise
@@ -1568,26 +1706,28 @@ class MaAlexaPlayer(Player):
         # the track finished instantly, and what the operator saw was ten
         # seconds of nothing followed by a paused player with no position.
         #
-        # Matching on the title because it is the only identity the two sides
-        # share, which is the same constraint `_queue_item_for` works under.
-        # Compared against the media's own title. The first version of this
-        # passed `_attr_current_media` to `_queue_item_titles`, which reads
-        # `.name` and `.media_item.name` off a *queue item*; a PlayerMedia has
-        # neither, so it returned an empty set and every position update was
-        # dropped. The scrubber then sat at zero while Alexa reported 64
-        # seconds, which is the same symptom this whole feature exists to fix,
+        # Matching on the title because for a position event it is the only
+        # identity the two sides share. Compared against current_media's own
+        # title, which is a plain string: an early version compared against a
+        # queue item's fields instead, found none on a PlayerMedia, and dropped
+        # every position update, leaving the scrubber at zero while Alexa
+        # reported 64 seconds -- the very symptom this feature exists to fix,
         # reintroduced by the guard meant to protect it.
         info = data.get("infoText")
         reported_title = (info or {}).get("title") if isinstance(info, dict) else None
         current = self._attr_current_media
         current_title = str(getattr(current, "title", "") or "") if current else ""
-        if current_title and reported_title:
+        # The title guard is skipped while a directive-learned identity is fresh:
+        # there, the current track is known from the play-order index, not the
+        # title, and current_media's title can still name the previous track for
+        # a poll cycle after a boundary. Dropping the new track's position over
+        # that lag is the scrubber-stall this guard exists to prevent, inverted.
+        if current_title and reported_title and not self._authority_fresh():
             reported = str(reported_title).strip().lower()
             wanted = current_title.strip().lower()
             # Alexa reports the title alone where Music Assistant may hold
             # "Artist - Title", so a containment check either way is what
-            # actually matches, the same problem `_queue_item_titles` solves
-            # for the polled path.
+            # actually matches.
             if reported != wanted and reported not in wanted and wanted not in reported:
                 self.logger.debug(
                     "%s: ignoring a position for %r while playing %r",
@@ -1706,6 +1846,16 @@ class MaAlexaPlayer(Player):
         confirmed, which is a check that reports success while checking
         nothing.
         """
+        if not self.enabled:
+            # Music Assistant ticks every registered player, disabled ones
+            # included, and the push slow-down never reaches a disabled player
+            # because the list of players a provider is given leaves them out.
+            # Nobody is shown the state of a disabled speaker, and each read
+            # still counts against the account-wide limit at Amazon: measured
+            # 2026-12-12, six state reads followed half a second later by a
+            # command got the command refused with TooManyRequests, where the
+            # same command with no reads before it was accepted.
+            return
         now = time.monotonic()
         # A player that is already failing is retried at the tick rate rather
         # than the throttled one. `_poll_failures` has to reach
@@ -1758,34 +1908,113 @@ class MaAlexaPlayer(Player):
             return []
         return [getattr(i, "name", "") or "" for i in items]
 
-    def _queue_item_for(self, title: str) -> str | None:
-        """Which MA queue item the polled title corresponds to.
+    def adopt_alexa_position(self, queue_item_id: str) -> None:
+        """Bind this player to the item the directive channel says is playing.
 
-        This is what lets MA's queue follow along. Alexa advances the queue
-        itself and never tells MA, so the only way MA's own index moves is by
-        recognising the title Alexa reports as one of its own items. Alexa
-        reports what is playing by name and never by anything it was handed, so
-        a name is all there is to match on. Duplicate titles resolve to the
-        first.
+        This is the authoritative identity, and while it is fresh the polled
+        title is not consulted for identity at all: it is the signal that used
+        to bind the wrong track. Called on the loop from the provider's position
+        handler.
 
-        The map built at play_media is the fast path. It lives only in memory,
-        so it is empty after a restart and after a queue transferred in from
-        another player, and those are exactly the moments MA's queue has no
-        other way to catch up: observed with the group audibly on one track
-        while MA's UI showed the track the queue had arrived holding. So the
-        live queue is scanned as a fallback.
+        Identity only -- this must not touch `_stream_offset_s`. A seek works by
+        republishing the track at an offset, and the republish's own Initiate
+        arrives here as an adopt; clearing the offset there wiped the value
+        play_media had just set, so `_report_position` stopped subtracting it
+        while MA still added its seek_position back, and the position landed at
+        twice the offset. The offset is owned by play_media (which sets it) and
+        the poll (which clears it when the polled title changes on a genuine
+        advance); this path stays out of it.
+
+        The new id is folded into current_media at once so a track change shows
+        immediately rather than at the next poll; the title and art follow from
+        the poll, which for a queue this provider published reports back exactly
+        what it was handed.
         """
-        wanted = title.lower()
-        if known := self._titles_to_items.get(wanted):
-            return known
+        changed = queue_item_id != self._authoritative_qiid
+        self._authoritative_qiid = queue_item_id
+        self._authoritative_at = self._authoritative_seen = time.monotonic()
+        if changed:
+            media = self._attr_current_media
+            if media is not None:
+                media.queue_item_id = queue_item_id
+                media.source_id = self.player_id
+            self.update_state()
+
+    def leave_alexa_queue(self) -> None:
+        """The directive channel left the published queue: drop the marker.
+
+        Alexa has run past the queue MA published into its continuation pool, or
+        onto something MA never queued. There is no MA item to name, so the poll
+        takes over and shows Alexa's own report as external playback, which is
+        what is actually happening.
+        """
+        if self._authoritative_qiid is not None:
+            self._authoritative_qiid = None
+            self.update_state()
+
+    def _authority_fresh(self) -> bool:
+        """Whether a directive-learned identity is still worth trusting.
+
+        The directive channel refreshes it at every track boundary, so this is
+        true for the whole of an ordinary session and false only once playback
+        has been silent past the backstop -- the case where a marker was left
+        behind with no stop or supersede to clear it.
+        """
+        return (self._authoritative_qiid is not None
+                and time.monotonic() - self._authoritative_seen < AUTHORITY_TTL_S)
+
+    def _authority_matches(self, title: str) -> bool:
+        """Whether the reported title is consistent with the placed item.
+
+        Not how the item is bound -- the directive index does that -- but a
+        veto: if the queue item the marker names cannot be found, or Alexa's
+        reported title is none of that item's plausible names, the marker is
+        describing a track Alexa has moved off, and the caller drops it. Uses the
+        same name set the fallback matches against, so a track Alexa reports by
+        title alone against an "Artist - Title" queue item still agrees.
+        """
+        qiid = self._authoritative_qiid
+        if not qiid:
+            return False
+        try:
+            item = self.mass.player_queues.get_item(self.player_id, qiid)
+        except Exception:
+            item = None
+        if item is None:
+            return False
+        return title.strip().lower() in _queue_item_titles(item)
+
+    def _safe_queue_item_for(self, title: str) -> str | None:
+        """A careful title match, for a queue no directive has placed.
+
+        Reached only when there is no fresh authoritative position: a voice
+        command Alexa is running on its own, or a session that outlived a
+        restart. It matches the same way the proven scan does -- Alexa's title
+        against every name a queue item could be reported under, including the
+        title split off an "Artist - Title" composite -- but refuses an ambiguous
+        hit instead of returning the first.
+
+        Two items answering to the same reported title is refused, not resolved
+        to the first. Without the play-order index the directive channel would
+        have given, there is nothing to tell a track from its cover of the same
+        name, and binding the first is exactly what bound a Dua Lipa cover to the
+        Beatles track Alexa was playing. One clear hit binds; an ambiguous one is
+        external, which shows Alexa's own report rather than a coin toss.
+
+        The publish-time title map is deliberately not consulted: it can be left
+        over from a queue that has since been superseded, and trusting it is the
+        stale bind this path exists to avoid.
+        """
+        wanted = title.strip().lower()
         try:
             items = self.mass.player_queues.items(self.player_id)
         except Exception:  # no queue for this player yet
             return None
-        for item in items or ():
-            if wanted in _queue_item_titles(item):
-                return item.queue_item_id
-        return None
+        hits = [
+            item.queue_item_id for item in (items or ())
+            if wanted in _queue_item_titles(item)
+        ]
+        return hits[0] if len(hits) == 1 else None
 
     def _apply_state(self, info: dict[str, Any]) -> None:
         # An empty payload is not a claim that nothing is playing. A speaker
@@ -1931,15 +2160,44 @@ class MaAlexaPlayer(Player):
         # said nothing about, so the last known value stands.
         previous = self._attr_current_media
         same_track = previous is not None and previous.title == title
-        matched = self._queue_item_for(title)
-        # A title that is in none of our queue items is external playback: a
-        # voice command Alexa is running on its own, not a queue MA composed and
-        # handed over. Say so, so MA shows this track rather than freezing on the
-        # queue item it can no longer follow. "alexa" is one of MA's
-        # EXTERNAL_SOURCES, which is the signal __final_active_source reads to
-        # stop preferring the (now stale) MA queue and fall back to current_media.
-        external = matched is None
+        # Identity has two sources, most authoritative first. The directive
+        # channel echoes the play-order index of a queue this provider published,
+        # which names the track exactly; while that is fresh it is the only
+        # identity consulted, because the polled title is the very signal that
+        # used to bind the wrong track. Only when no directive has placed this
+        # player -- a voice command, or a session that outlived a restart -- does
+        # the poll fall back to a title match, and that match now refuses an
+        # ambiguous hit rather than guessing.
+        if self._authority_fresh() and (
+                time.monotonic() - self._authoritative_at <= AUTHORITY_SETTLE_S
+                or self._authority_matches(title)):
+            matched = self._authoritative_qiid
+            external = False
+            # The poll just confirmed the marker is still the playing track, so
+            # renew its liveness. This is what keeps a track longer than the
+            # backstop from lapsing to a title match part way through.
+            self._authoritative_seen = time.monotonic()
+        else:
+            # Either no directive has placed this player, or a fresh marker is
+            # being overtaken by a title it plainly does not name -- a new voice
+            # session this provider could not see. Drop a stale marker so it
+            # cannot keep binding a track Alexa has already moved off, then match
+            # carefully.
+            self._authoritative_qiid = None
+            matched = self._safe_queue_item_for(title)
+            external = matched is None
+        # A title that resolved to no queue item is external playback: a voice
+        # command Alexa is running on its own, not a queue MA composed and handed
+        # over. Say so, so MA shows this track rather than freezing on the queue
+        # item it can no longer follow. "alexa" is one of MA's EXTERNAL_SOURCES,
+        # which is the signal __final_active_source reads to stop preferring the
+        # (now stale) MA queue and fall back to current_media.
         self._attr_active_source = "alexa" if external else self.player_id
+        # The active source has to be present in source_list with its transport
+        # flags for MA to route a skip to it; on a queue this provider handed
+        # over, MA adds its own queue source, but external playback needs this
+        # one or next/previous/pause are refused before reaching the handlers.
+        self._attr_source_list = [ALEXA_EXTERNAL_SOURCE] if external else []
         # Whether the title resolved to an MA queue item is the whole ball
         # game: PlayerQueues._update_queue_from_player bails out entirely when
         # it cannot parse an item id, so an unmatched title means the queue
@@ -2031,8 +2289,13 @@ class MaAlexaProvider(PlayerProvider):
         if stored:
             return str(stored)
         minted = factory() if factory is not None else secrets.token_hex(length)
+        # immediate=True flushes to disk now instead of on the debounced save
+        # timer. Persisting is the whole point of these values, and a restart
+        # inside the debounce window would lose the write and silently re-mint a
+        # different secret on the next read, invalidating URLs Amazon already
+        # holds or the passphrase a person is mid-way through typing.
         self.mass.config.set_raw_provider_config_value(
-            self.instance_id, key, minted, encrypted=True
+            self.instance_id, key, minted, encrypted=True, immediate=True
         )
         self.logger.info("generated %s for this Music Assistant instance", what)
         return minted
@@ -2047,9 +2310,15 @@ class MaAlexaProvider(PlayerProvider):
         Nothing else guards the linking page, so it is not decoration: it is
         what stops anyone who finds the public endpoint from linking their own
         Alexa to this library.
+
+        Decrypted before returning: `_minted` hands back the stored config
+        value as-is, which for this encrypted entry is the ciphertext once it
+        has survived a reload. The endpoint compares what a person types against
+        this string, so it has to be the passphrase, not its encrypted form.
         """
-        return self._minted(CONF_LINK_SECRET, "an account linking passphrase",
-                            length=6)
+        stored = self._minted(CONF_LINK_SECRET, "an account linking passphrase",
+                              length=6)
+        return self.mass.config.decrypt_string(str(stored))
 
     async def handle_async_init(self) -> None:
         self.logger.info("ma_alexa provider build %s", build_stamp())
@@ -2104,10 +2373,22 @@ class MaAlexaProvider(PlayerProvider):
 
         self.webserver: MaAlexaWebServer | None = None
         serving = False
-        if self.config.get_value(CONF_SERVE_ENDPOINT, True):
+        # Serve unless the operator explicitly turned it off. get_value returns a
+        # stored None (the state until the toggle is ever touched) rather than the
+        # entry's True default, and reading None as "do not serve" left the
+        # endpoint down on an instance that had never opted into bridge mode. Only
+        # an explicit False selects the standalone-bridge path.
+        if self.config.get_value(CONF_SERVE_ENDPOINT, True) is not False:
             port = int(self.config.get_value(CONF_ENDPOINT_PORT) or DEFAULT_PORT)
             self.webserver = MaAlexaWebServer(self.logger, port=port)
             serving = await self.webserver.start()
+            # Advertise the endpoint over MA's shared zeroconf responder, once
+            # the listener is actually up. Optional and a no-op unless MDNS is
+            # set; never allowed to fail the load, since a name is a convenience
+            # and the endpoint is reachable by address regardless.
+            if serving:
+                with contextlib.suppress(Exception):
+                    await mdns.advertise(self.mass, port)
 
         # Publish where the endpoint actually is, which is not the same as
         # where it was configured to be. A published queue is a file on disk,
@@ -2146,8 +2427,32 @@ class MaAlexaProvider(PlayerProvider):
         self._volume_read: dict[str, tuple[int, bool]] = {}
         self._volume_read_at = 0.0
         self._volume_read_lock = asyncio.Lock()
+        # Volumes waiting to be sent, newest per player; see `send_volume`.
+        self._volume_pending: dict[str, tuple[MaAlexaPlayer, int]] = {}
+        self._volume_sender: asyncio.Task | None = None
+        self._volume_sent_at = 0.0
+
+        # When any player last issued a transport command, so a volume
+        # correction on any player can step aside for it (see
+        # VOLUME_TRANSPORT_GRACE). Account-wide because the rate budget is.
+        self._last_transport_at = 0.0
 
         self.router = push_router.PushRouter()
+        # contentId -> queue_item_ids in published order, so a directive that
+        # names a play-order index of a queue this process published can be
+        # turned into the MA item it means. Memory only, like the router it sits
+        # beside: after a restart neither survives, and an in-flight queue falls
+        # back to the careful poll path until the next play. Bounded the same way
+        # the router's tables are.
+        self._published_items: dict[str, list[str]] = {}
+        # The directive channel runs on the web server's thread pool; core calls
+        # this observer from there. Registered here and cleared in unload so a
+        # reload does not leave core holding a callback bound to a dead provider.
+        # Stored so unload clears exactly this registration and not a successor's:
+        # a bound method is a fresh object on every access, so the reference has
+        # to be kept to be compared later.
+        self._position_observer = self._note_alexa_position
+        core.set_position_observer(self._position_observer)
         self.push_auth = push_auth.PushAuth(
             store_path=str(
                 pathlib.Path(self.mass.storage_path) / "ma_alexa" / "push-auth.json"
@@ -2175,6 +2480,16 @@ class MaAlexaProvider(PlayerProvider):
         # itself and delivering events to players that no longer exist.
         with contextlib.suppress(Exception):
             await self.push_stream.stop()
+        if self._volume_sender is not None:
+            self._volume_sender.cancel()
+        with contextlib.suppress(Exception):
+            self._restore_prepare()
+        # Before core goes on serving directives into a callback that closes over
+        # a provider being torn down. Compare-and-clear, so if a reload has
+        # already registered the successor's observer this stale unload leaves it
+        # alone rather than nulling it.
+        with contextlib.suppress(Exception):
+            core.clear_position_observer(getattr(self, "_position_observer", None))
         self.stream_route.unregister()
         # Before the pool it runs on goes away with the webserver, and before
         # anything else: its handler is bound to this instance, so a scheduled
@@ -2185,16 +2500,171 @@ class MaAlexaProvider(PlayerProvider):
                 unregister()
         with contextlib.suppress(Exception):
             subsonic_patch.restore(self.logger)
+        # Withdraw the mDNS name from MA's shared responder before the endpoint
+        # it points at goes away. A no-op unless advertise() published one.
+        with contextlib.suppress(Exception):
+            await mdns.stop()
+        # Tear down the module-level thread pools so a reload does not leak the
+        # old worker threads and stack a second pool on top. Each rebuilds
+        # lazily on next use.
+        from . import mastream_cache, queue_api
+
+        for module in (core, queue_api, mastream_cache):
+            with contextlib.suppress(Exception):
+                module.shutdown_pool()
         if self.webserver is not None:
             await self.webserver.stop()
             self.webserver = None
 
     async def loaded_in_mass(self) -> None:
         self._apply_subsonic_patch()
-        await self._login()
-        await self.discover_players()
+        self._install_prepare_skip()
+        if not alexapy_compat.install_single_attempt():
+            self.logger.warning(
+                "this alexapy does not expose its undecorated request; refused "
+                "commands will retry on its own back-off")
+        # A decayed Amazon session must not abort provider load. Discovery needs
+        # that session and is skipped without it; the served Alexa endpoint,
+        # account-linking OAuth and the setup flow do not need it. Letting a
+        # failed login raise here tore the whole provider (its webserver
+        # included) back down, which is the "endpoint not served" state a stale
+        # session produced. Same doctrine as _apply_subsonic_patch: never fail
+        # load over a recoverable auth problem. _start_push reports its own
+        # status and never raises, so it runs either way.
+        if await self._login_or_warn():
+            await self.discover_players()
         await self._start_push()
         self._register_debug_commands()
+
+    async def _login_or_warn(self) -> bool:
+        """Log in to Amazon, or record why and continue in a degraded state.
+
+        Returns whether the session is usable. A failed login is a warning
+        rather than a raise: device discovery needs the session and is skipped
+        without it, but the served endpoint and setup do not, and aborting the
+        load would take the endpoint down with it.
+        """
+        try:
+            await self._login()
+        except LoginFailed as err:
+            self.logger.warning(
+                "Amazon session is not usable: %s Device discovery and live "
+                "updates stay off until it is re-authenticated; playback "
+                "routing and setup are unaffected.", err)
+            self._session_usable = False
+            return False
+        except Exception:
+            self.logger.exception(
+                "Amazon login failed unexpectedly; continuing without a "
+                "session so the endpoint stays served")
+            self._session_usable = False
+            return False
+        self._session_usable = True
+        return True
+
+    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
+        """Return the options config entries for this loaded instance.
+
+        Music Assistant 2.10 resolves these on every load, before
+        ``handle_async_init``, and rehydrates the stored config against them: a
+        setting absent from this set has its stored value dropped. That is why
+        the whole of ``_settings_entries`` is returned -- the visible fields, the
+        live-updates group and the hidden generated secrets alike -- rather than
+        a hand-picked subset. Building the skill up is the setup flow's job (see
+        ``setup_flow.py``), so the numbered step rail is not repeated here; what
+        does appear is the flat recovery section (``wizard.maintenance_entries``)
+        folded behind Show-advanced, which the setup flow has no place for.
+
+        The legacy module-level ``get_config_entries`` still exists for the
+        standalone CLI, which Music Assistant 2.10 no longer calls; this instance
+        method is the one it resolves.
+        """
+        # The catalog-source picker offers the music providers MA has loaded, so
+        # a person chooses from a list rather than typing instance ids. MA itself
+        # is a music provider and is left out: it consumes the catalog, it is not
+        # a source for it.
+        catalog_provider_options = [
+            ConfigValueOption(title=prov.name, value=prov.instance_id)
+            for prov in self.mass.get_providers(ProviderType.MUSIC)
+            if prov.instance_id != self.instance_id
+        ]
+        entries: list[ConfigEntry] = list(
+            _settings_entries(catalog_provider_options))
+
+        # The account-link passphrase is surfaced read-only once minted, because
+        # a person has to type it into the Alexa app to link. It carries a "not
+        # linked yet" banner until a linked request has been seen (see
+        # setup_steps.account_linked). The other generated secrets stay hidden.
+        passphrase = _passphrase_for_display(self.mass.config, self.instance_id)
+        if passphrase:
+            entries.extend(settings.link_passphrase_entries(
+                passphrase, setup_steps.account_linked()))
+
+        # The flat recovery section (disconnect, disable, discard stale record,
+        # regenerate passphrase). Gated on local state plus whether a passphrase
+        # exists, so it adds no network to a settings load.
+        entries.extend(wizard.maintenance_entries(
+            has_passphrase=bool(passphrase)))
+        return tuple(entries)
+
+    async def handle_config_action(
+        self, action: str
+    ) -> tuple[ConfigEntry, ...] | None:
+        """Run a pressed options-page action, then re-render the form.
+
+        Music Assistant 2.10 hands the action id without the form values, so an
+        action's inputs come from the saved config (``get_value`` decrypts on the
+        way out), not from unsaved form fields. The actions here are the flat
+        recovery section (disconnect, disable, discard stale record, regenerate
+        passphrase); provisioning and the live-updates sign-in live in the setup
+        flow.
+        """
+        if action in (wizard.ACTION_DISCONNECT_AMAZON, wizard.ACTION_DISABLE,
+                      wizard.ACTION_FORGET_SKILL):
+            # maintenance_run is blocking (SMAPI round trips), so it goes to a
+            # worker thread; it records its own outcome, which the re-render
+            # below surfaces as the section's result label.
+            values = {
+                key: self.config.get_value(key) for key in self.config.values
+            }
+            public_base = str(self.config.get_value(CONF_PUBLIC_BASE) or "")
+            await asyncio.to_thread(
+                wizard.maintenance_run, action, values, public_base)
+            return await self.get_config_entries()
+        if action == wizard.ACTION_REGENERATE_PASSPHRASE:
+            # Not a maintenance_run action: it writes provider config and updates
+            # the live endpoint, both of which need `mass` on the event loop.
+            self._regenerate_passphrase()
+            return await self.get_config_entries()
+        raise ActionUnavailable(f"Unknown config action: {action}")
+
+    def _regenerate_passphrase(self) -> None:
+        """Mint a fresh account-link passphrase, retiring the old one.
+
+        The passphrase is a long-lived bearer secret and the only guard on the
+        public linking page, with no other revocation path, so regenerating it is
+        how a leaked one is retired. The new value is stored encrypted and pushed
+        into the running endpoint immediately (``core.oauth.LINK_SECRET``), so the
+        old passphrase stops working without a reload.
+
+        This is not an unlink: a device that already linked holds tokens the
+        signing key validates, not the passphrase, so it keeps working. Only new
+        links need the new passphrase.
+        """
+        new = secrets.token_hex(6)
+        # immediate=True: flush to disk now, not on the debounced save timer. A
+        # restart inside the debounce window would drop the new passphrase and
+        # revert the endpoint to the old one, while the settings page still shows
+        # the new value, so a person types a passphrase that is genuinely correct
+        # on screen yet rejected by the endpoint.
+        self.mass.config.set_raw_provider_config_value(
+            self.instance_id, CONF_LINK_SECRET, new, encrypted=True, immediate=True)
+        core.oauth.LINK_SECRET = new
+        self.logger.info("regenerated the account-link passphrase")
+        wizard.remember(wizard.ACTION_REGENERATE_PASSPHRASE, setup_ops.Outcome(
+            True,
+            "New passphrase generated; it is shown above. The old one no longer "
+            "works. Devices already linked are unaffected."))
 
     def _apply_subsonic_patch(self) -> None:
         """Speed up MA's OpenSubsonic playlist resolution in-process (see subsonic_patch).
@@ -2206,6 +2676,44 @@ class MaAlexaProvider(PlayerProvider):
             return
         with contextlib.suppress(Exception):
             subsonic_patch.apply(self.logger)
+
+    def _install_prepare_skip(self) -> None:
+        """Stop Music Assistant buffering audio an Echo will never ask it for.
+
+        Before the first track of a queue is handed to a player, Music
+        Assistant starts filling its own audio buffer for it and waits until
+        that is ready, so the stream is warm when the player asks. A track on
+        the Subsonic server is published by its Subsonic id and the Echo
+        streams it from there; nothing ever asks Music Assistant for it.
+        Measured 2026-12-12, that wait was 1.15s of the 1.4s between a play
+        request arriving and `play_media` being called, on every track start.
+
+        Only the "prepare" call is answered early, only for this provider's
+        players, and only for an item `_subsonic_id` recognises. A track served
+        from Music Assistant is untouched, and so is every other caller: a
+        stream request still builds the buffer it needs.
+
+        Never allowed to break provider load, hence the suppress.
+        """
+        self._restore_prepare = lambda: None
+        with contextlib.suppress(Exception):
+            audio = self.mass.streams.audio
+            original = audio.get_audio_buffer
+            if getattr(original, "_ma_alexa_skip", False):
+                return
+            provider = self
+
+            async def get_audio_buffer(queue_item: Any, *args: Any, **kwargs: Any) -> Any:
+                if kwargs.get("reason") == "prepare" and _subsonic_id(queue_item) is not None:
+                    player = provider.mass.players.get_player(queue_item.queue_id)
+                    if isinstance(player, MaAlexaPlayer):
+                        return None
+                return await original(queue_item, *args, **kwargs)
+
+            get_audio_buffer._ma_alexa_skip = True  # type: ignore[attr-defined]
+            audio.get_audio_buffer = get_audio_buffer
+            self._restore_prepare = lambda: setattr(audio, "get_audio_buffer", original)
+            self.logger.info("skipping the first-track buffer warm-up for Subsonic tracks")
 
     # -- growing-token debug commands ----------------------------------------
     #
@@ -2274,9 +2782,15 @@ class MaAlexaProvider(PlayerProvider):
             settings.set_push_status("Live updates are switched off.")
             return
         if not await self.push_auth.restore():
-            settings.set_push_status(self.push_auth.state.detail)
-            self.logger.info(
-                "live updates are not connected: %s", self.push_auth.state.detail)
+            # push_auth's failure text says "Sign in again to restore it.",
+            # written for a build with a sign-in button on this page. On 2.10 the
+            # sign-in lives in the Reconfigure flow instead, so point there.
+            detail = self.push_auth.state.detail.replace(
+                "Sign in again to restore it.",
+                "Reconnect it from this provider's Reconfigure button "
+                "(choose \"Reconnect live updates\").").strip()
+            settings.set_push_status(detail)
+            self.logger.info("live updates are not connected: %s", detail)
             return
         settings.set_push_status("Connecting...")
         await self.push_stream.start()
@@ -2300,6 +2814,82 @@ class MaAlexaProvider(PlayerProvider):
         # not publish can be attributed at all.
         self.router.learn_from(event, player_id)
         player.apply_push(event)
+
+    # -- the authoritative position path -------------------------------------
+    #
+    # Distinct from the push path above, which learns state from Amazon's event
+    # stream. This learns *identity* from the directive channel the webserver
+    # serves in-process: every GetNextItem, and each Initiate and queue control,
+    # carries the play-order index Alexa is at against the contentId this
+    # provider published. That index names the playing track exactly, which the
+    # polled title never could.
+
+    def note_published_items(self, content_id: str, ids_to_items: dict[str, str]) -> None:
+        """Remember which MA queue item each published song id belongs to.
+
+        Called on the loop at play_media. Keyed by the song id core resolves a
+        track under, so a directive's play-order index -- resolved through core's
+        own served list to a song id -- maps back to the MA item regardless of
+        how the queue was permuted or whether a track was dropped in validation.
+        Bounded like the router's tables: one entry per published queue, oldest
+        insertion evicted first.
+        """
+        if not content_id or not ids_to_items:
+            return
+        self._published_items[content_id] = dict(ids_to_items)
+        while len(self._published_items) > push_router.MAX_ENTRIES:
+            del self._published_items[next(iter(self._published_items))]
+
+    def _note_alexa_position(self, content_id: str, index: int,
+                             queue_id: str) -> None:
+        """A directive says this contentId is at this play-order index.
+
+        Runs on the webserver's thread pool, where core dispatches directives,
+        so it does only thread-safe work: reads of maps written on the loop and
+        core's own (cached, pure) queue resolution. The single mutation of a
+        player is handed back to the loop with call_soon_threadsafe.
+
+        The index is resolved to a song through `core.queue_order` -- the exact
+        list, in the exact play order, core itself serves -- and that song's id
+        is mapped back to the MA queue item. Keying on the served song rather
+        than a parallel position is what makes this immune to a track core
+        dropped in validation or any reordering: those move positions but never
+        the id. An index past the base queue is Alexa into the continuation pool,
+        tracks MA never queued, so the player is released back to the poll rather
+        than pinned to a stale track.
+        """
+        player_id = self.router.player_for_content(content_id)
+        if player_id is None:
+            return  # not a queue this process published; nothing to place
+        mapping = self._published_items.get(content_id)
+        if not mapping:
+            return
+        loop = getattr(self.mass, "loop", None)
+        if loop is None:
+            return
+        try:
+            ordered = core.queue_order(content_id, queue_id)
+        except Exception:  # noqa: BLE001 - a bad read must not stall a directive
+            return
+        qiid = None
+        if 0 <= index < len(ordered):
+            qiid = mapping.get(str(ordered[index].get("id") or ""))
+        if qiid is not None:
+            loop.call_soon_threadsafe(self._adopt_alexa_position, player_id, qiid)
+        else:
+            loop.call_soon_threadsafe(self._leave_alexa_queue, player_id)
+
+    def _adopt_alexa_position(self, player_id: str, queue_item_id: str) -> None:
+        """On the loop: tell the player which item the directive channel placed."""
+        player = self.mass.players.get_player(player_id)
+        if isinstance(player, MaAlexaPlayer):
+            player.adopt_alexa_position(queue_item_id)
+
+    def _leave_alexa_queue(self, player_id: str) -> None:
+        """On the loop: the directive channel left the published queue."""
+        player = self.mass.players.get_player(player_id)
+        if isinstance(player, MaAlexaPlayer):
+            player.leave_alexa_queue()
 
     def _on_push_health(self, connected: bool) -> None:
         """Slow the poll while the stream is up, restore it when it is not."""
@@ -2339,6 +2929,15 @@ class MaAlexaProvider(PlayerProvider):
         MA runs as an HA add-on and the user would rather have one login: see
         README, "Running through Home Assistant instead".
         """
+        if not getattr(self, "_session_usable", True):
+            # A decayed Amazon session cannot enumerate devices, and get_devices
+            # raises rather than returning empty. Music Assistant re-invokes this
+            # after load, separately from loaded_in_mass, so the guard lives here
+            # rather than only at the call site. Discovery resumes once the
+            # session is re-authenticated.
+            self.logger.debug(
+                "skipping device discovery: Amazon session is not usable")
+            return
         async with self._discovery_lock:
             devices = await AlexaAPI.get_devices(self.login)
         if not devices:
@@ -2388,6 +2987,69 @@ class MaAlexaProvider(PlayerProvider):
 
         await self._seed_volumes()
 
+    def send_volume(self, player: MaAlexaPlayer, wanted: int) -> None:
+        """Queue a volume for sending and return at once.
+
+        One sender for the whole account rather than one call per player, so
+        that it can do two things a per-player call cannot: put every member of
+        a group fan-out into a single request, and pace requests against a
+        limit that is account-wide. Only the newest value per speaker is kept,
+        so a drag that outruns the pacing sends where the slider ended up and
+        not every place it passed through.
+        """
+        self._volume_pending[player.player_id] = (player, wanted)
+        if self._volume_sender is None or self._volume_sender.done():
+            self._volume_sender = asyncio.create_task(self._send_volumes())
+
+    async def _send_volumes(self) -> None:
+        """Send what is pending, one request at a time, until nothing is."""
+        await asyncio.sleep(VOLUME_GATHER_SECONDS)
+        refused_since, refusals = 0.0, 0
+        while self._volume_pending:
+            wait = self._volume_sent_at + VOLUME_MIN_GAP - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            batch = list(self._volume_pending.values())
+            self._volume_pending = {}
+            nodes = [volume_node(p.device, self.login, w) for p, w in batch]
+            behavior = nodes[0] if len(nodes) == 1 else {
+                "@type": "com.amazon.alexa.behaviors.model.ParallelNode",
+                "nodesToExecute": nodes,
+            }
+            started = time.monotonic()
+            taken = True
+            try:
+                taken = await alexapy_compat.single_attempt(
+                    batch[0][0].state_api.run_behavior(behavior, queue_delay=0))
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001 - one failed send must not end the sender
+                self.logger.warning("volume send failed: %s", err)
+            if not taken:
+                refused_since = refused_since or started
+                if time.monotonic() - refused_since < COMMAND_RETRY_LIMIT:
+                    # Back in the queue, behind anything newer for the same
+                    # speaker, and tried again with whatever is wanted then.
+                    for p, w in batch:
+                        self._volume_pending.setdefault(p.player_id, (p, w))
+                    await asyncio.sleep(retry_delay(refusals))
+                    refusals += 1
+                    continue
+                self.logger.warning(
+                    "Amazon refused a volume change for %.0fs; giving up on %s",
+                    COMMAND_RETRY_LIMIT, ", ".join(f"{p.name} {w}" for p, w in batch))
+                refused_since, refusals = 0.0, 0
+                continue
+            if refusals:
+                self.logger.info("Amazon took the volume change after %d refusals", refusals)
+            refused_since, refusals = 0.0, 0
+            self._volume_sent_at = time.monotonic()
+            self.logger.info(
+                "volume sent in %.2fs: %s", self._volume_sent_at - started,
+                ", ".join(f"{p.name} {w}" for p, w in batch))
+            for p, w in batch:
+                p.volume_sent(w)
+
     async def current_volume(self, serial: str) -> int | None:
         """This device's volume right now, from a briefly shared reading.
 
@@ -2404,6 +3066,18 @@ class MaAlexaProvider(PlayerProvider):
                 self._volume_read_at = now
         entry = self._volume_read.get(serial)
         return entry[0] if entry else None
+
+    def note_transport(self) -> None:
+        """Record that a transport command just fired, on any player.
+
+        A volume correction consults this to decide whether to yield the shared
+        rate budget for a moment; see VOLUME_TRANSPORT_GRACE.
+        """
+        self._last_transport_at = time.monotonic()
+
+    def transport_recently(self, window: float) -> bool:
+        """Whether a transport command fired within the last `window` seconds."""
+        return time.monotonic() - self._last_transport_at < window
 
     async def _seed_volumes(self) -> None:
         """Give every player a volume before anything has played.
@@ -2507,7 +3181,7 @@ class MaAlexaProvider(PlayerProvider):
     def publish_tracks(
         self, items: list[QueueItem]
     ) -> tuple[list[str | dict[str, Any]], dict[str, str]]:
-        """Map queue items to things the bridge can stream, with a title index.
+        """Map queue items to things the bridge can stream, with an id index.
 
         Two kinds come out, and the bridge accepts both in one list:
 
@@ -2524,19 +3198,25 @@ class MaAlexaProvider(PlayerProvider):
         routing a track through MA when Subsonic already has it would buy
         nothing and spend disk.
 
-        The second return value is title -> queue_item_id, used later to guess
-        which MA item a polled Alexa title corresponds to. Alexa reports what
-        is playing by name and never by anything we handed it, so a name is all
-        there is to match on.
+        A map of published song id -> queue_item_id comes back beside the tracks.
+        A later directive names a play-order index; core resolves that index
+        against its own served list to a song id, and this maps that id back to
+        the MA queue item, with no title matching. Keyed by song id rather than a
+        parallel position so it cannot fall out of step with what core actually
+        serves: a track core drops in validation, or any reordering, changes
+        positions but never the id -> item mapping.
         """
+        from . import queue_api
+
         allow_ma = bool(self.config.get_value(CONF_MA_SOURCE, True))
         tracks: list[str | dict[str, Any]] = []
-        titles: dict[str, str] = {}
+        ids_to_items: dict[str, str] = {}
         from_ma = 0
         skipped = 0
 
         for item in items:
             entry: str | dict[str, Any] | None = None
+            published_id = ""
             subsonic_id = _subsonic_id(item)
             if subsonic_id is not None:
                 # A Subsonic track, streamed straight from Navidrome. Published
@@ -2547,16 +3227,27 @@ class MaAlexaProvider(PlayerProvider):
                 # id when the item carries no usable title, letting the bridge
                 # fetch it the old way for that one track.
                 entry = self._subsonic_track(item, subsonic_id) or subsonic_id
+                # The id core will resolve this track under, either way: a
+                # prepared record keeps `id == subsonic_id` and a bare id is that
+                # id. This is what a later directive's index maps back to.
+                published_id = subsonic_id
             elif allow_ma:
                 entry = self._ma_track(item)
                 if entry is not None:
                     from_ma += 1
+                    # core.resolve_tracks gives an MA track the id `ma:<ref>`; the
+                    # same shape is reproduced here so the index maps back to it.
+                    published_id = f"{queue_api.MA_ID_PREFIX}{entry.get('ref', '')}"
             if entry is None:
                 skipped += 1
                 continue
             tracks.append(entry)
-            if item.name:
-                titles.setdefault(item.name.lower(), item.queue_item_id)
+            # First occurrence wins for a duplicate track: two copies of one song
+            # share an id, so a directive index landing on either resolves to the
+            # first copy's MA item. Same track, same metadata; only the queue
+            # position indicator can be off by the gap between the duplicates.
+            if published_id:
+                ids_to_items.setdefault(published_id, item.queue_item_id)
 
         if from_ma:
             self.logger.info(
@@ -2570,7 +3261,7 @@ class MaAlexaProvider(PlayerProvider):
                 "and were left out",
                 skipped, len(items),
             )
-        return tracks, titles
+        return tracks, ids_to_items
 
     def _ma_track(self, item: QueueItem) -> dict[str, Any] | None:
         """A queue item described well enough for the bridge to serve it.

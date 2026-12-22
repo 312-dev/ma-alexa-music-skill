@@ -101,6 +101,30 @@ class PushRouter:
 
         return None
 
+    def player_for_content(self, content_id: str) -> str | None:
+        """The player that published this contentId, if still remembered.
+
+        The directive channel names a contentId and never a device, so this is
+        how a GetNextItem for `ext:<token>` finds the player that handed Alexa
+        that token. Same table and TTL the now-playing path resolves against;
+        exposed on its own because the directive path has a plain contentId
+        rather than an event to hand `resolve`.
+        """
+        if not content_id:
+            return None
+        # Read-only on purpose: this is called from the web server's thread pool
+        # while note_publish and resolve run on MA's loop. `_live` deletes an
+        # expired entry, and a delete racing the loop's `_prune` iteration would
+        # be the one unsafe access. Reading without pruning cannot race a resize,
+        # and the loop-side paths clean the expired entry soon enough.
+        entry = self._by_content.get(content_id)
+        if entry is None:
+            return None
+        player_id, at = entry
+        if time.time() - at > CONTENT_TTL:
+            return None
+        return player_id
+
     def learn_from(self, event: Any, player_id: str) -> None:
         """Take whatever identity an event offers, for placing later ones.
 

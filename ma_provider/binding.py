@@ -12,11 +12,16 @@ search, did a proof-of-playback directive follow it before the next search
 did. That question can be answered from the capture filenames alone, and it is
 the only honest measure of the binding there is.
 
-Two halves, and they exist for different failures. The keep-alive re-cycles on
-a clock, ahead of the decay, and refuses to run while a session is live. The
+Two halves, and they exist for different failures. The keep-alive re-provisions
+on a clock, ahead of the decay, and refuses to run while a session is live. The
 reactive detector catches whatever that clock is too slow for, and is
-deliberately allowed to cycle mid-session, because by the time it fires the
+deliberately allowed to run mid-session, because by the time it fires the
 session is already broken.
+
+Both halves re-provision through the manifest re-put alone (setup_ops.
+refresh_binding), never by cycling enablement: deleting enablement drops the
+account link, and restoring the link is a manual step in the Alexa app, so a
+timer that deletes enablement leaves the skill unlinked until a human re-links.
 
 Lived in the Flask wizard's background thread until that was retired. Nothing
 here was tied to it: the loop is now one of Music Assistant's scheduled tasks,
@@ -56,8 +61,8 @@ def _auto_sync_due(state: dict, now: float) -> bool:
 # Configurable because four is an extrapolation from two observations, and the
 # real survival time is a property of Amazon's provisioning rather than of this
 # code, so it may well differ per account. The miss detector below measures it:
-# lower this until the detector stops firing. Cost is only more enablement
-# cycles, which draw on a different rate pool from catalog uploads and are
+# lower this until the detector stops firing. Cost is only more manifest
+# re-puts, which draw on a different rate pool from catalog uploads and are
 # nowhere near it. Zero disables the keep-alive and leaves only the detector.
 BINDING_KEEPALIVE_HOURS = float(os.environ.get("BINDING_KEEPALIVE_HOURS", "4"))
 
@@ -107,9 +112,11 @@ BINDING_GRACE_SECONDS = 60.0
 # emits a TRACK-level search to re-describe the playing item and never emits an
 # Initiate, because Amazon re-forms the speaker cluster in its own audio layer
 # and simply re-pulls the existing stream URL with a Range request. A single
-# superseded or cancelled utterance looks the same. Both are normal, and the
-# detector cycled the skill on both, which is worse than doing nothing: the
-# cycle lands mid-session and is itself the thing that breaks playback.
+# superseded or cancelled utterance looks the same. Both are normal, and back
+# when the detector cycled enablement on both it was worse than doing nothing:
+# that cycle landed mid-session and was itself the thing that broke playback.
+# The detector re-provisions rather than cycles now, which is gentler, but a
+# re-provision fired at a live session for a non-outage is still wasted churn.
 #
 # The real outage produced three misses in a row with no playback of any kind
 # between them, so two is enough to separate the shapes.
@@ -237,8 +244,8 @@ def _reactive_check(state: dict, now: float, log) -> None:
         return
 
     log.warning("binding detector: %d searches in a row never reached "
-                "playback, cycling once", health["consecutive_misses"])
-    outcome = setup_ops.cycle_enablement(
+                "playback, re-provisioning once", health["consecutive_misses"])
+    outcome = setup_ops.refresh_binding(
         state.get("skill_id") or os.environ.get("SKILL_ID", ""))
     store.update(reactive_armed=False, reactive_cycled_at=time.time(),
                  reactive_misses=0, reactive_last_miss=health["miss_at"])
@@ -258,7 +265,7 @@ def tick(now: float | None = None, log: logging.Logger | None = None) -> str:
     Blocking, and safe to call on a schedule. Order matters: the keep-alive is
     tried first because it is the cheap preventive one and refuses to run
     during a session, and the reactive check is last because it is the only
-    path here that may cycle mid-session.
+    path here that may re-provision mid-session.
 
     Every branch is a no-op when there is nothing to do, so the ordinary
     result is "nothing", and a caller can log the exceptions rather than the
@@ -271,9 +278,16 @@ def tick(now: float | None = None, log: logging.Logger | None = None) -> str:
     if not smapi_rest.connected():
         return "not connected to Amazon"
 
+    # Re-enabled 2026-08-22, now link-preserving. Both halves used to call
+    # cycle_enablement, whose delete_enablement drops the account link (Alexa
+    # only offers link restoration by hand in the app), so a timer left the
+    # skill unlinked until a human re-linked it. That was why this was off from
+    # 2026-08-10. They now call refresh_binding instead, which re-provisions the
+    # provider slot with the manifest re-put alone and never touches enablement
+    # or the link, so it is safe to run on a clock and mid-session.
     if _binding_stale(state, stamp) and not _recent_traffic():
-        log.info("binding keep-alive: last cycle is stale, re-cycling")
-        outcome = setup_ops.cycle_enablement(setup_ops.skill_id(state))
+        log.info("binding keep-alive: last refresh is stale, re-provisioning")
+        outcome = setup_ops.refresh_binding(setup_ops.skill_id(state))
         log.info("binding keep-alive: %s", outcome.detail)
         return f"keep-alive: {outcome.detail}"
 
@@ -283,7 +297,7 @@ def tick(now: float | None = None, log: logging.Logger | None = None) -> str:
     before = store.load().get("reactive_cycled_at") or 0.0
     _reactive_check(state, stamp, log)
     after = store.load().get("reactive_cycled_at") or 0.0
-    return "detector cycled the skill" if after > before else "nothing"
+    return "detector re-provisioned the skill" if after > before else "nothing"
 
 
 # The public names. The leading underscores are historical: these were private
