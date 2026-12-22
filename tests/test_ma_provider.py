@@ -230,6 +230,10 @@ def _bare_player(provider, cls=None):
         debug=lambda *a, **k: None)
     player.is_group = False
     player._player_id = "p1"
+    # `enabled` is read off the config Music Assistant writes in __init__, and
+    # remembered in the property cache it also creates there.
+    player._config = SimpleNamespace(enabled=True)
+    player._cache = {}
     player._attr_current_media = None
     player._titles_to_items = {}
     return player
@@ -1527,8 +1531,16 @@ def _volume_player(provider, reported=None):
     # the stand-ins are declared on a subclass rather than assigned onto the
     # instance, where they would raise "has no setter".
     fake_api = FakeApi()
+
+    def send_volume(player, wanted):
+        # What the provider's sender does for one player with nothing else
+        # pending: the value goes out and the player is told it has.
+        sent.append(wanted / 100)
+        player.volume_sent(wanted)
+
     fake_provider = SimpleNamespace(
-        current_volume=lambda _serial: _resolved(reported))
+        current_volume=lambda _serial: _resolved(reported),
+        send_volume=send_volume)
     cls = type("VolumeTestPlayer", (provider.MaAlexaPlayer,), {
         "state_api": property(lambda self: fake_api),
         "provider_instance": property(lambda self: fake_provider),
@@ -1588,6 +1600,122 @@ async def test_a_newer_request_supersedes_the_one_being_confirmed():
 
     assert first.cancelled() or first.done()
     assert 0.36 not in player.sent[1:], "the abandoned value was not resent"
+
+
+def _volume_sender(provider):
+    """A provider with only its volume sender wired, and the speakers to send to.
+
+    Returns the provider, a factory for fake players, and the list of
+    behaviors that reached Amazon.
+    """
+    behaviors: list[dict] = []
+    refusals: list[int] = []
+
+    class FakeApi:
+        async def run_behavior(self, node, queue_delay=None):
+            behaviors.append(node)
+            if refusals:
+                # What the request layer does when Amazon refuses a single
+                # attempt: it says so in the caller's list.
+                refusals.pop()
+                provider.alexapy_compat._SINGLE_ATTEMPT.get().append("refused")
+
+    instance = _bare_provider(provider)
+    instance.login = SimpleNamespace(customer_id="CUSTOMER")
+    instance._volume_pending = {}
+    instance._volume_sender = None
+    instance._volume_sent_at = 0.0
+
+    def speaker(serial):
+        confirmed: list[int] = []
+        return SimpleNamespace(
+            player_id=serial, name=serial, confirmed=confirmed,
+            device=SimpleNamespace(
+                _device_type="TYPE", device_serial_number=serial, _locale="en-US"),
+            state_api=FakeApi(), volume_sent=confirmed.append)
+
+    instance.refusals = refusals
+    return instance, speaker, behaviors
+
+
+def _sent_volumes(behavior):
+    nodes = behavior.get("nodesToExecute") or [behavior]
+    return {n["operationPayload"]["deviceSerialNumber"]: n["operationPayload"]["value"]
+            for n in nodes}
+
+
+async def test_a_group_volume_change_is_one_request():
+    """Music Assistant calls volume_set once per member. Sent one by one that
+    is a request per speaker against a limit the whole account shares."""
+    provider = _provider_module()
+    instance, speaker, behaviors = _volume_sender(provider)
+    members = [speaker("A"), speaker("B"), speaker("C")]
+    for level, member in zip((20, 21, 22), members):
+        instance.send_volume(member, level)
+    await instance._volume_sender
+
+    assert len(behaviors) == 1, "the fan-out must leave as a single behavior"
+    assert behaviors[0]["@type"].endswith("ParallelNode")
+    assert _sent_volumes(behaviors[0]) == {"A": 20, "B": 21, "C": 22}
+    assert [m.confirmed for m in members] == [[20], [21], [22]], (
+        "each member starts its confirm once the request has left")
+
+
+async def test_only_the_newest_volume_for_a_speaker_is_sent():
+    """A drag is a run of values for one speaker. The ones it passed through
+    are not worth a request each."""
+    provider = _provider_module()
+    instance, speaker, behaviors = _volume_sender(provider)
+    one = speaker("A")
+    for level in (20, 30, 40):
+        instance.send_volume(one, level)
+    await instance._volume_sender
+
+    assert [_sent_volumes(b) for b in behaviors] == [{"A": 40}]
+
+
+async def test_a_refused_volume_is_retried_with_the_newest_value():
+    """Amazon refuses a command when the account has been busy. What goes out
+    on the retry is where the slider is by then, not where it was."""
+    provider = _provider_module()
+    original = provider.COMMAND_RETRY_DELAYS
+    provider.COMMAND_RETRY_DELAYS = (0.2,)
+    try:
+        instance, speaker, behaviors = _volume_sender(provider)
+        instance.refusals.append(1)
+        one, two = speaker("A"), speaker("B")
+        instance.send_volume(one, 20)
+        instance.send_volume(two, 20)
+        await asyncio.sleep(provider.VOLUME_GATHER_SECONDS + 0.02)
+        instance.send_volume(one, 35)        # moved on while the retry waits
+        await instance._volume_sender
+    finally:
+        provider.COMMAND_RETRY_DELAYS = original
+
+    assert [_sent_volumes(b) for b in behaviors] == [
+        {"A": 20, "B": 20}, {"A": 35, "B": 20}]
+    assert one.confirmed == [35] and two.confirmed == [20], (
+        "nothing is confirmed until Amazon has taken it")
+
+
+async def test_a_volume_arriving_mid_send_goes_out_after_the_gap():
+    """The first change is not held back for a later one, and the later one is
+    not dropped: it follows, no sooner than the gap allows."""
+    provider = _provider_module()
+    original = provider.VOLUME_MIN_GAP
+    provider.VOLUME_MIN_GAP = 0.05
+    try:
+        instance, speaker, behaviors = _volume_sender(provider)
+        one = speaker("A")
+        instance.send_volume(one, 20)
+        await asyncio.sleep(provider.VOLUME_GATHER_SECONDS + 0.02)
+        assert [_sent_volumes(b) for b in behaviors] == [{"A": 20}]
+        instance.send_volume(one, 35)
+        await instance._volume_sender
+    finally:
+        provider.VOLUME_MIN_GAP = original
+
+    assert [_sent_volumes(b) for b in behaviors] == [{"A": 20}, {"A": 35}]
 
 
 def test_the_poll_does_not_overwrite_a_volume_just_asked_for():
@@ -1828,6 +1956,26 @@ def test_a_tick_inside_the_read_interval_does_not_ask_amazon():
     asyncio.run(player.poll())
     assert asked == []
     assert player._attr_elapsed_time > 10.0
+
+
+def test_a_disabled_player_is_never_read():
+    """Music Assistant ticks disabled players too, and the push slow-down never
+    reaches them. Their reads counted against the limit commands are held to,
+    for a state nobody is shown."""
+    provider = _provider_module()
+    player = _ticking(provider, state="PLAYING", elapsed=10.0,
+                      last_updated=time.time() - 5.0)
+    player._config = SimpleNamespace(enabled=False)
+    player._cache = {}
+    player._last_read_at = 0.0
+    player.update_state = lambda *a, **k: None
+    asked = []
+    type(player).state_api = property(
+        lambda self: SimpleNamespace(get_state=lambda: asked.append("read")))
+
+    asyncio.run(player.poll())
+    asyncio.run(player.poll(force=True))
+    assert asked == []
 
 
 def test_a_resync_reads_amazon_however_recently_it_was_read():

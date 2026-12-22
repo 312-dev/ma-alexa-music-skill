@@ -9,7 +9,7 @@ of it should be. Bumping the pin is how those fixes arrive, and the point of
 this module is to make a bump cheap to verify: one file to reread, and
 `tests/test_alexapy_compat.py` fails loudly if any of these names have moved.
 
-There are three private touches and each has a reason that is not laziness:
+There are four private touches and each has a reason that is not laziness:
 
 `_cookiefile`
     alexapy decides where to save cookies from the `outputpath` callable, and
@@ -30,6 +30,13 @@ There are three private touches and each has a reason that is not laziness:
     `login(cookies=...)` expects. This is the specific incompatibility that
     makes a saved session reusable at all.
 
+`AlexaAPI._request` and its `__wrapped__`
+    alexapy retries a refused request itself, after one second, then two, four,
+    eight. For a state poll that is right. For a command somebody is waiting on
+    it is seconds of silence spent holding a value that may already be stale,
+    and there is no parameter that turns it off. `backoff` leaves the undecorated
+    function on `__wrapped__`, which is what `single_attempt` calls.
+
 Music Assistant's built-in alexa provider touches `_session`, `_cookiefile`,
 `_outputpath` and `_debug` in the same way. That is worth knowing before
 treating any of this as unusually fragile: alexapy removing them would break
@@ -40,6 +47,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Awaitable
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
 import aiohttp
@@ -55,6 +64,12 @@ REQUIRED_LOGIN_ATTRS = (
     "_session",
     "_create_session",
     "_get_cookies_from_session",
+)
+
+# The same, for AlexaAPI. `_request` has to exist and has to still be wrapped by
+# `backoff`, or `single_attempt` has nothing to reach past.
+REQUIRED_API_ATTRS = (
+    "_request",
 )
 
 # Public API this provider relies on. Listed for the same reason: a public
@@ -75,6 +90,63 @@ REQUIRED_LOGIN_API = (
     "session",
     "url",
 )
+
+
+# The list a single attempt records its refusal in, or None when alexapy's own
+# retry is wanted. A context variable so that it follows one command through
+# alexapy's layers and touches no other request made at the same moment.
+_SINGLE_ATTEMPT: ContextVar[list[str] | None] = ContextVar(
+    "ma_alexa_single_attempt", default=None)
+
+
+def install_single_attempt() -> bool:
+    """Let `single_attempt` send a request once, without alexapy's back-off.
+
+    Replaces `AlexaAPI._request` with a function that behaves exactly as before
+    unless a single attempt is in progress in the calling task. Returns False,
+    changing nothing, when the installed alexapy no longer exposes the
+    undecorated request; commands then retry the way alexapy always did.
+    """
+    from alexapy import AlexaAPI
+    from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
+
+    retrying = AlexaAPI._request
+    if getattr(retrying, "_ma_alexa_single_attempt", False):
+        return True
+    once = getattr(retrying, "__wrapped__", None)
+    if once is None:
+        return False
+
+    async def _request(self: Any, method: str, uri: str, *args: Any, **kwargs: Any) -> Any:
+        refused = _SINGLE_ATTEMPT.get()
+        if refused is None:
+            return await retrying(self, method, uri, *args, **kwargs)
+        try:
+            return await once(self, method, uri, *args, **kwargs)
+        except (AlexapyTooManyRequestsError, AlexapyConnectionError,
+                aiohttp.ClientConnectionError) as err:
+            refused.append(type(err).__name__)
+            return None
+
+    _request._ma_alexa_single_attempt = True  # type: ignore[attr-defined]
+    AlexaAPI._request = _request  # type: ignore[method-assign]
+    return True
+
+
+async def single_attempt(call: Awaitable[Any]) -> bool:
+    """Await one alexapy call with no retry. False means Amazon did not take it.
+
+    The caller decides what to do about a refusal, which is the point: it can
+    choose its own wait and send whatever is wanted *now*, where alexapy would
+    wait twice as long each time and send what was wanted at the start.
+    """
+    refused: list[str] = []
+    token = _SINGLE_ATTEMPT.set(refused)
+    try:
+        await call
+    finally:
+        _SINGLE_ATTEMPT.reset(token)
+    return not refused
 
 
 def cookie_path(storage_path: str, username: str) -> str:

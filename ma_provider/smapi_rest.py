@@ -363,6 +363,22 @@ def enablement_status(skill_id: str, stage: str = "development") -> bool:
         raise
 
 
+def set_account_linking(skill_id: str, config: dict, stage: str = "development") -> None:
+    """Register the account-linking client. `config` is the accountLinkingRequest."""
+    call("PUT", f"/v1/skills/{skill_id}/stages/{stage}/accountLinkingClient",
+         {"accountLinkingRequest": config})
+
+
+def account_linking_status(skill_id: str, stage: str = "development") -> bool:
+    try:
+        call("GET", f"/v1/skills/{skill_id}/stages/{stage}/accountLinkingClient")
+        return True
+    except SmapiError as exc:
+        if exc.status in (404, 401):
+            return False
+        raise
+
+
 # --- catalogs ---------------------------------------------------------------
 
 

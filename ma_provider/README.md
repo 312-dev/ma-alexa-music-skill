@@ -352,12 +352,13 @@ its whole interval on top. It is what makes the track position track, and it
 costs **one connection for the whole account** no matter how many Echoes are on
 it, where polling costs one request per speaker per interval.
 
-Press `Connect Amazon for live updates` and sign in. This is a separate
-authorization from the developer account used to create the skill, because
+Run the provider's setup again, choose `Reconnect live updates (Amazon
+sign-in)` and sign in. This is a separate authorization from the developer account used to create the skill, because
 Amazon issues them from different places: this one is the account the Echo
 devices are registered to. It opens Amazon's real sign-in page, so a captcha or
 a two-factor prompt can be answered by hand, and it is the same flow Music
-Assistant's own alexa provider uses. The window closes itself when it is done.
+Assistant's own alexa provider uses. Close the window once it says you are
+signed in.
 
 The stream reconnects on its own with backoff, and the token renews itself
 before it expires. **Polling never stops**, only slows to 30 or 60 seconds:

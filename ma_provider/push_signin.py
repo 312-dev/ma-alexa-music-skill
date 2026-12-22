@@ -5,9 +5,8 @@ needs Music Assistant's webserver and its authentication helper, so it is kept
 as thin as it can be and holds no logic worth testing in isolation.
 
 The flow is deliberately the one Music Assistant's own alexa provider uses,
-step for step: an ACTION entry in the provider settings opens a popup,
-`AuthenticationHelper` waits for it to come back, and alexapy's `AlexaProxy`
-serves Amazon's real login pages through a route on MA's webserver so a captcha
+step for step: a setup flow opens the login as an external step and waits for
+it to come back, and alexapy's `AlexaProxy` serves Amazon's real login pages through a route on MA's webserver so a captcha
 or a two-factor prompt can be answered by hand.
 
 Two reasons to copy it rather than invent something. It is a flow the operator
@@ -31,14 +30,21 @@ from . import alexapy_compat, push_auth
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.setup_flow import SetupSession
 
-# Routes on MA's webserver, live only for the duration of one sign-in.
-#
-# PROXY_PATH is what the proxy rewrites Amazon's URLs to point at, so it is the
-# base and keeps its trailing slash. PROXY_WILDCARD is what is actually
-# registered: one entry, any method, matching every page underneath.
+# Route base on MA's webserver, live only for the duration of one sign-in. The
+# proxy rewrites Amazon's URLs to point at this, so it keeps its trailing slash;
+# the flow id is appended per sign-in so two flows cannot share a route. What is
+# registered is one wildcard under it (any method), matching every page beneath.
 PROXY_PATH = "/ma_alexa/auth/proxy/"
-PROXY_WILDCARD = "/ma_alexa/auth/proxy/*"
+
+# What the browser is shown once the proxy has captured the session. The flow is
+# resumed separately, server side, by fetching the setup session's callback_url.
+_SUCCESS_HTML = (
+    "<html><body><h2>Signed in.</h2>"
+    "<p>Live updates are connecting. You can close this window.</p>"
+    "</body></html>"
+)
 
 
 # Amazon serves one page holding two forms, and which panel is expanded is
@@ -118,10 +124,10 @@ def _clear_register_form(html: str) -> str:
 
 
 async def sign_in(
+    session: SetupSession,
     mass: MusicAssistant,
     auth: push_auth.PushAuth,
     *,
-    session_id: str,
     url: str,
     email: str,
     password: str,
@@ -129,19 +135,27 @@ async def sign_in(
     cookie_path: str,
     logger: Any,
 ) -> push_auth.AuthState:
-    """Run the interactive Amazon sign-in and keep what it produces.
+    """Run the interactive Amazon sign-in in a setup flow and keep what it makes.
 
-    Returns the resulting state rather than raising, because this is rendered
-    straight into a settings page and an operator needs to be told what to do
-    next, not handed a traceback.
+    Driven by a Music Assistant setup session: the proxied Amazon login opens as
+    the session's external step, and the session resumes when the proxy has
+    captured the credentials. This is the 2.10 replacement for the old
+    ``AuthenticationHelper`` (removed that release), which an options-page action
+    could once use to open a browser and wait; only a setup flow can now.
+
+    Returns the resulting state rather than raising, because the caller renders
+    it into the flow and an operator needs to be told what to do next, not handed
+    a traceback.
     """
     try:
+        import aiohttp
         from aiohttp import web
         from alexapy import AlexaLogin, AlexaProxy
-        from music_assistant.helpers.auth import AuthenticationHelper
+        from music_assistant.models.setup_flow import StepExpiredError
     except ImportError as err:  # pragma: no cover - hard dependencies
         return push_auth.AuthState(
-            detail=f"Live updates are unavailable: {err}", needs_login=True)
+            detail=f"The sign-in dependencies are missing: {err}",
+            needs_login=True)
 
     def _build(secret: str) -> Any:
         return AlexaLogin(
@@ -180,63 +194,41 @@ async def sign_in(
             )
 
     base = mass.webserver.base_url.rstrip("/")
-    proxy_url = f"{base}{PROXY_PATH}"
+    # Scope the route to this flow so two sign-ins cannot share it, matching the
+    # built-in Alexa provider's setup flow.
+    proxy_path = f"{PROXY_PATH}{session.flow_id}/"
+    proxy_url = f"{base}{proxy_path}"
     proxy = AlexaProxy(login, proxy_url)
     await _prefer_signin_page(proxy, login, logger)
     finished = False
 
+    async def handler(request: web.Request) -> Any:
+        nonlocal finished
+        response = await proxy.all_handler(request)
+        if "Successfully logged in" in getattr(response, "text", ""):
+            finished = True
+            # The proxy has captured the credentials onto `login`. Resume the
+            # flow by fetching the session's callback_url server side, and hand
+            # the browser a plain success page. (The old code redirected the
+            # browser to a helper callback that auto-closed the popup; a setup
+            # session has no such page, so the resume is done here instead and
+            # the operator simply closes the window.)
+            async with aiohttp.ClientSession() as http:
+                with contextlib.suppress(Exception):
+                    await http.get(session.callback_url)
+            return web.Response(text=_SUCCESS_HTML, content_type="text/html")
+        return response
+
+    # One wildcard route, any method. Amazon's login is not two URLs: a
+    # two-factor challenge lands on /ap/cvf/verify, a captcha somewhere else
+    # again, and each unregistered path is a 404 in the middle of a sign-in that
+    # was otherwise working. register_dynamic_route returns its own unregister.
+    unregister = mass.webserver.register_dynamic_route(f"{proxy_path}*", handler)
     try:
-        helper_context = AuthenticationHelper(mass, session_id)
-    except Exception as err:  # noqa: BLE001
-        await push_auth.close_quietly(login)
-        return push_auth.AuthState(
-            detail=f"Could not start the sign-in: {err}", needs_login=True)
-
-    try:
-        async with helper_context as helper:
-
-            async def handler(request: web.Request) -> Any:
-                nonlocal finished
-                response = await proxy.all_handler(request)
-                if "Successfully logged in" in getattr(response, "text", ""):
-                    finished = True
-                    # Send the *browser* to the callback rather than fetching
-                    # it from here.
-                    #
-                    # Both routes release `helper.authenticate()`, so the
-                    # difference is only in what the operator is left looking
-                    # at, and it is the whole difference. Music Assistant's
-                    # callback answers with `<body onload="window.close()">`,
-                    # so a browser that arrives there closes its own popup and
-                    # the settings page simply updates. Fetching it server side
-                    # consumes that page here, and the popup is left showing
-                    # whatever we invent instead, which is a dead end the
-                    # operator has to notice and dismiss.
-                    #
-                    # Music Assistant's own alexa provider fetches it server
-                    # side and hands back a page of its own, which is where
-                    # this started. Following it that far was a mistake: the
-                    # auto-closing popup is the native pattern and it is
-                    # already built.
-                    #
-                    # By this point `proxy.all_handler` has already captured
-                    # the token onto `login`, so nothing is lost by redirecting
-                    # away.
-                    return web.HTTPFound(helper.callback_url)
-                return response
-
-            # One wildcard route, any method. Amazon's login is not two URLs:
-            # a two-factor challenge lands on /ap/cvf/verify, a captcha
-            # somewhere else again, and each unregistered path is a 404 in the
-            # middle of a sign-in that was otherwise working. Music Assistant's
-            # own alexa provider registers only the base path and
-            # /ap/signin/*, and has the same gap.
-            #
-            # The catch-all matches a route whose path ends in "/*" by prefix,
-            # and a method of "*" against anything, so this one entry covers
-            # every page the flow can visit.
-            mass.webserver.register_dynamic_route(PROXY_WILDCARD, handler, "*")
-            await helper.authenticate(proxy_url)
+        # Opens proxy_url in the operator's browser and returns once the handler
+        # above has fetched callback_url. The deadline bounds a sign-in that is
+        # begun and then abandoned.
+        await session.external(proxy_url, step_id="push_login", expires_in=300)
 
         if not await login.test_loggedin():
             await push_auth.close_quietly(login)
@@ -257,11 +249,13 @@ async def sign_in(
             # cookie above is still worth keeping, so the login is not closed.
             logger.info("signed in, but live updates could not be registered")
         return auth.state
-    except KeyError:
-        # No callback parameter: the operator closed the popup.
+    except StepExpiredError:
+        # The external step's deadline passed with no success: the operator
+        # closed the window or never finished.
         await push_auth.close_quietly(login)
         return push_auth.AuthState(
-            detail="Sign-in was cancelled.", needs_login=True)
+            detail="The Amazon sign-in was not completed in time.",
+            needs_login=True)
     except Exception as err:  # noqa: BLE001 - rendered, not raised
         await push_auth.close_quietly(login)
         logger.debug("sign-in failed: %s", type(err).__name__)
@@ -271,4 +265,4 @@ async def sign_in(
         if not finished:
             logger.debug("sign-in ended without a success page")
         with contextlib.suppress(Exception):
-            mass.webserver.unregister_dynamic_route(PROXY_WILDCARD, "*")
+            unregister()

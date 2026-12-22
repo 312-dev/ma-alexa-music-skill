@@ -18,6 +18,7 @@ from typing import Callable
 from . import smapi_rest
 
 from . import setup_captures as captures
+from . import setup_state as store
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,18 @@ def _amazon_traffic(max_age: float = 7 * 86400) -> bool:
 
 def _endpoint_done(state: dict) -> bool:
     return bool(state.get("endpoint_ok")) or _amazon_traffic()
+
+
+def account_linked(state: dict | None = None) -> bool:
+    """Has the Alexa account been linked to the skill.
+
+    Recorded (account_linked_at) when the account-link OAuth flow completes and,
+    guarded, on each later token refresh, so any value means linking has
+    happened. Until then the passphrase has not been entered in the Alexa app and
+    the skill answers nothing, which is what the settings-page banner warns about.
+    """
+    current = store.load() if state is None else state
+    return bool(current.get("account_linked_at"))
 
 
 def _amazon_done(_state: dict) -> bool:

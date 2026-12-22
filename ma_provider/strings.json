@@ -1,0 +1,57 @@
+{
+  "config_entries": {
+    "lwa_client_id": {
+      "label": "Login with Amazon client ID"
+    },
+    "lwa_client_secret": {
+      "label": "Login with Amazon client secret"
+    },
+    "vendor_id": {
+      "label": "Vendor ID"
+    }
+  },
+  "setup_flow": {
+    "check_server": {
+      "title": "Checking your music server",
+      "description": "Runs one search against your library to confirm Music Assistant can reach it. Configured is not the same as reachable, and the difference only shows up later as Alexa answering with silence."
+    },
+    "check_endpoint": {
+      "title": "Checking the public endpoint",
+      "description": "Resolves the name, opens TLS and sends a real directive over the public URL. Every failure this catches is one Amazon never reports: it simply never calls, and the skill sits there looking created."
+    },
+    "amazon": {
+      "title": "Connect your Amazon developer account",
+      "description": "Register a Login with Amazon security profile in the Amazon developer console, allow this service's redirect URL, then paste the client ID and secret. The next step opens Amazon's consent page."
+    },
+    "amazon_login": {
+      "title": "Approve on Amazon",
+      "description": "Open the page, sign in and approve. This window returns on its own once Amazon has redirected back to this service."
+    },
+    "provision": {
+      "title": "Creating the skill and catalogs",
+      "description": "Registers a development-stage music skill and its five catalogs on your Amazon developer account, and links it so playback can start. Anything already created is reused, not duplicated."
+    },
+    "upload": {
+      "title": "Uploading your library",
+      "description": "Sends your artists, albums, tracks, playlists and genres to Amazon so Alexa can recognize them by name, then re-binds the skill. Unchanged catalogs are skipped, so this is cheap to run again after adding music."
+    },
+    "apply": {
+      "title": "Apply the changes",
+      "description": "Reloads the Alexa provider so everything set up here takes effect."
+    },
+    "abort": {
+      "server_missing": "No music server is configured yet. Set it on the options page, then run setup again.",
+      "server_unreachable": "The music server could not be reached. See the details above.",
+      "endpoint_unreachable": "Amazon cannot reach this service yet. See the details above.",
+      "provision_failed": "The skill or catalogs could not be created. See the details above.",
+      "upload_failed": "The library upload did not finish. See the details above."
+    }
+  },
+  "errors": {
+    "server_missing": "No music server is configured.",
+    "server_unreachable": "The music server could not be reached.",
+    "endpoint_unreachable": "The public endpoint is not reachable yet.",
+    "provision_failed": "The skill or catalogs could not be created.",
+    "upload_failed": "The library upload did not finish."
+  }
+}

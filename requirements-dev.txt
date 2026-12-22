@@ -7,6 +7,11 @@ pytest>=8
 aiohttp>=3.9
 pytest-aiohttp>=1.0
 
+# Arrives with alexapy in Music Assistant. Without it the step that takes the
+# account password back out of Amazon's create-account form does nothing, and
+# the test for it fails.
+beautifulsoup4>=4.12
+
 # The config-entry model, so the setup rail (ma_provider/wizard.py) is tested
 # rather than skipped. Without it the code that decides whether an operator can
 # finish setup at all is the least covered code in the project, which is how a

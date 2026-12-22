@@ -34,6 +34,10 @@ DEFAULTS = {
     "uploads": {},
     "catalog_hashes": {},
     "enabled": False,
+    # When the Alexa account was last seen linked to the skill (the account-link
+    # OAuth flow completing, and each later token refresh). Zero means never
+    # linked, which the settings page turns into a "not linked yet" banner.
+    "account_linked_at": 0.0,
     # The reactive binding detector's circuit breaker. Armed means a miss may
     # trigger one re-provision cycle; it disarms on that attempt and only
     # re-arms when playback is observed working again, so a cause the cycle

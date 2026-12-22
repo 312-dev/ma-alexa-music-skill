@@ -35,6 +35,21 @@ def test_the_private_names_we_depend_on_still_exist(name):
     )
 
 
+@pytest.mark.parametrize("name", alexapy_compat.REQUIRED_API_ATTRS)
+def test_the_request_we_reach_past_is_still_wrapped(name):
+    """`single_attempt` calls the function `backoff` wrapped. If alexapy stops
+    decorating it, or renames it, commands quietly go back to its doubling
+    retry, and this is where that should be found out."""
+    from alexapy import AlexaAPI
+
+    assert hasattr(AlexaAPI, name)
+    request = getattr(AlexaAPI, name)
+    # Under a running provider it is already replaced; the original is one
+    # level further in either way.
+    assert getattr(request, "_ma_alexa_single_attempt", False) or hasattr(
+        request, "__wrapped__")
+
+
 @pytest.mark.parametrize("name", alexapy_compat.REQUIRED_LOGIN_API)
 def test_the_public_api_we_call_still_exists(name):
     assert hasattr(alexapy.AlexaLogin, name) or name in _slots_and_annotations()

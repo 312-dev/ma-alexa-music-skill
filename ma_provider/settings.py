@@ -64,12 +64,12 @@ AFTER_CONTENT_OPTIONS = (
 )
 
 # Live updates. The status entry holds no value and exists to render a
-# sentence; the action is a button. Neither is a setting in the usual sense,
-# which is why they are grouped under a category of their own rather than
-# scattered among the credentials they sit next to.
+# sentence; it is not a setting in the usual sense, which is why it is grouped
+# under a category of its own rather than scattered among the credentials it
+# sits next to. Signing in is not a button here -- it drives a browser and so
+# lives in the setup flow (see setup_flow._connect_push).
 CONF_PUSH_ENABLED = "push_enabled"
 CONF_PUSH_STATUS = "push_status"
-ACTION_PUSH_SIGN_IN = "push_sign_in"
 PUSH_CATEGORY = "Live updates"
 
 # Section headings for the everyday settings. Without a category every entry
@@ -229,6 +229,13 @@ def _settings_entries(
             # running provider.
             requires_reload=True,
         ),
+        # The serving fields below are deliberately not gated behind
+        # serve_endpoint. Music Assistant blanks the stored value of any field
+        # whose depends_on is unmet when it loads the config, and serve_endpoint
+        # reads as unset (None) until the toggle above is touched -- its True
+        # default does not apply to a stored None. Gating these behind it erased
+        # the serving config the endpoint needs, surfacing only as an endpoint
+        # that would not serve while every value sat present in settings.json.
         ConfigEntry(
             key=CONF_PUBLIC_BASE,
             type=ConfigEntryType.STRING,
@@ -242,8 +249,6 @@ def _settings_entries(
                 "play, with nothing in any log to say why."
             ),
             required=False,
-            depends_on=CONF_SERVE_ENDPOINT,
-            depends_on_value=True,
             requires_reload=True,
         ),
         ConfigEntry(
@@ -252,15 +257,15 @@ def _settings_entries(
             label="Music server URL",
             category=CONNECTIONS_CATEGORY,
             description=(
-                "Your Subsonic-compatible server, for example "
-                "http://navidrome.local:4533. Music Assistant streams every track from "
-                "here; it is not required to be reachable from the internet, "
-                "because Amazon fetches audio through Music Assistant rather than "
-                "directly."
+                "Optional. Leave this empty when you have picked catalog "
+                "providers above: Music Assistant then serves the library "
+                "itself, from whatever providers you use, and nothing here is "
+                "read. Set it only to run without catalog providers, where the "
+                "skill reads a Subsonic-compatible server instead, for example "
+                "http://navidrome.local:4533. Either way it need not be reachable "
+                "from the internet; Amazon fetches audio through Music Assistant."
             ),
             required=False,
-            depends_on=CONF_SERVE_ENDPOINT,
-            depends_on_value=True,
             requires_reload=True,
         ),
         ConfigEntry(
@@ -269,8 +274,6 @@ def _settings_entries(
             label="Music server username",
             category=CONNECTIONS_CATEGORY,
             required=False,
-            depends_on=CONF_SERVE_ENDPOINT,
-            depends_on_value=True,
             requires_reload=True,
         ),
         ConfigEntry(
@@ -279,8 +282,6 @@ def _settings_entries(
             label="Music server password",
             category=CONNECTIONS_CATEGORY,
             required=False,
-            depends_on=CONF_SERVE_ENDPOINT,
-            depends_on_value=True,
             requires_reload=True,
         ),
         ConfigEntry(
@@ -402,7 +403,15 @@ def _settings_entries(
 
 
 def _push_entries() -> tuple[ConfigEntry, ...]:
-    """The live-updates group: a switch, a status line and a sign-in button."""
+    """The live-updates group: a switch and a status line.
+
+    There is no sign-in button here. Signing in drives a browser through
+    Amazon's own login, which only a setup flow can do on Music Assistant 2.10
+    (an options-page action cannot open a page and wait), so that lives in the
+    provider's Reconfigure flow instead. The status line reports every state and,
+    when the session needs re-auth, points at Reconfigure (see
+    provider._start_push).
+    """
     return (
         ConfigEntry(
             key=CONF_PUSH_ENABLED,
@@ -425,21 +434,6 @@ def _push_entries() -> tuple[ConfigEntry, ...]:
             category=PUSH_CATEGORY,
             required=False,
         ),
-        ConfigEntry(
-            key=ACTION_PUSH_SIGN_IN,
-            type=ConfigEntryType.ACTION,
-            label="Connect Amazon for live updates",
-            action=ACTION_PUSH_SIGN_IN,
-            category=PUSH_CATEGORY,
-            description=(
-                "Opens Amazon's own sign-in page so a captcha or a two-factor "
-                "prompt can be answered. This is a separate authorization from "
-                "the developer account used to create the skill, because "
-                "Amazon issues them from different places: this one is the "
-                "account your Echo devices are registered to."
-            ),
-            required=False,
-        ),
     )
 
 
@@ -457,6 +451,46 @@ def set_push_status(text: str) -> None:
 
 def push_status_text() -> str:
     return _PUSH_STATUS
+
+
+def link_passphrase_entries(
+    passphrase: str, linked: bool) -> list[ConfigEntry]:
+    """The account-link passphrase, with a banner while linking is outstanding.
+
+    The passphrase does nothing until it is typed into the Alexa app to link the
+    account to the skill, and until then the skill answers nothing however
+    healthy everything else looks. So while no link has been seen an ALERT banner
+    says so above the passphrase; once linking has happened the banner drops and
+    the passphrase stays as a reference for linking another device.
+
+    The passphrase is a read-only STRING rather than a LABEL so its value sits in
+    a field a person can select and copy -- a LABEL's text cannot be selected.
+    (Same pattern the partify plugin uses for its share URLs.)
+    """
+    entries: list[ConfigEntry] = []
+    if not linked:
+        entries.append(ConfigEntry(
+            key="alert_not_linked",
+            type=ConfigEntryType.ALERT,
+            label=("Not linked yet. In the Alexa app, enable this skill and "
+                   "enter the passphrase below to link your account. Until you "
+                   "do, the skill cannot play anything."),
+            required=False,
+        ))
+    entries.append(ConfigEntry(
+        key="link_passphrase_display",
+        type=ConfigEntryType.STRING,
+        label="Account link passphrase",
+        value=passphrase,
+        default_value="",
+        read_only=True,
+        required=False,
+        description=(
+            "Enter this in the Alexa app to link your account to the skill."
+            if not linked else
+            "Your account is linked. Keep this to link another device."),
+    ))
+    return entries
 
 
 # The values this provider generates for itself. Declared, and hidden.

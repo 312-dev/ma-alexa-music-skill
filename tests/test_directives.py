@@ -8,6 +8,7 @@ playing the whole library at random.
 
 from __future__ import annotations
 
+import re
 import pytest
 
 from conftest import directive
@@ -168,13 +169,17 @@ def test_unknown_entity_prefix_falls_back_to_search(client):
     assert out["payload"]["content"]["id"].startswith("ar:")
 
 
+# A whole-library shuffle, with the seed that picks which part of it plays.
+LIBRARY_SHUFFLE = re.compile(r"rnd:all:[0-9a-f]{8}")
+
+
 def test_empty_criteria_plays_library(client):
     """'play <provider name>' arrives with no attributes."""
     out = post(client, directive(
         "Alexa.Media.Search", "GetPlayableContent",
         {"selectionCriteria": {"attributes": []}},
     ))
-    assert out["payload"]["content"]["id"] == "rnd:all"
+    assert LIBRARY_SHUFFLE.fullmatch(out["payload"]["content"]["id"])
 
 
 def test_artist_request_prefers_artist_over_track(client):
@@ -210,7 +215,12 @@ def test_genre_request(client):
     "shuffle", "shuffle my music", "Play My Library", "  my   music  ",
 ])
 def test_library_intent_maps_whole_library_phrases(app, spoken):
-    assert app._library_intent(spoken) == "rnd:all"
+    assert LIBRARY_SHUFFLE.fullmatch(app._library_intent(spoken))
+
+
+def test_each_library_shuffle_is_a_different_one(app):
+    """The seed in the id picks the slice, so a fixed one repeats the same songs."""
+    assert app._library_intent("my library") != app._library_intent("my library")
 
 
 @pytest.mark.parametrize("spoken", [
@@ -236,7 +246,7 @@ def test_library_phrase_plays_the_random_library(client):
         {"selectionCriteria": {"attributes": [{"value": "shuffle my music"}]}},
     ))
     content = out["payload"]["content"]
-    assert content["id"] == "rnd:all"
+    assert LIBRARY_SHUFFLE.fullmatch(content["id"])
     assert content["metadata"]["name"]["speech"]["text"] == "My Library"
 
 
